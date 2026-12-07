@@ -39,6 +39,17 @@ Run the benchmark (compares markus vs cmark-gfm vs md4c; cmark-gfm runs in plain
 cmake --build build --target run_bench
 ```
 
+Code coverage (gcov/llvm-cov; report via gcovr, filtered to markus.h):
+```bash
+cmake -S . -B build-cov -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON \
+      -DMARKUS_BUILD_GFM_TESTS=ON -DMARKUS_ENABLE_COVERAGE=ON
+cmake --build build-cov && ctest --test-dir build-cov
+gcovr build-cov --filter 'markus\.h' --html-details coverage.html --print-summary
+```
+CI runs the same flow in the `coverage` job of `.github/workflows/ci.yml`,
+uploads the HTML/XML report as an artifact, and pushes `coverage.xml` to
+Codecov (badge in README.md; needs `CODECOV_TOKEN` secret only for private repos).
+
 Opt-in GFM feature tests (run cmark-gfm's GFM spec extension sections against
 markus). Markus implements the GFM extensions (table, autolink, strikethrough,
 tasklist, tagfilter); these tests exercise them against cmark-gfm's reference

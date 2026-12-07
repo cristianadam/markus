@@ -43,3 +43,52 @@ jobs:
       - name: Run benchmark
         shell: bash
         run: build/bench --rounds 2 --benchmark_min_time=0.5
+
+  coverage:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install gcovr
+        run: pip install gcovr
+
+      - name: Configure
+        run: >-
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Debug
+          -DBUILD_TESTING=ON
+          -DMARKUS_BUILD_GFM_TESTS=ON
+          -DMARKUS_ENABLE_COVERAGE=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Generate coverage report
+        run: |
+          gcovr build \
+            --filter markus.h \
+            --html-details coverage.html \
+            --xml coverage.xml \
+            --print-summary
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage.html
+            coverage.xml
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: coverage.xml
+          # Required only for private repositories.
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false

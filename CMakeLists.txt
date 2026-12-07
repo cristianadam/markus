@@ -25,6 +25,11 @@ option(MARKUS_BUILD_GFM_TESTS "Build the opt-in cmark-gfm GFM feature tests" OFF
 option(MARKUS_BUILD_FUZZER "Build the markus fuzzing harness (standalone / AFL driver)" OFF)
 option(MARKUS_BUILD_FUZZER_LIBFUZZER "Build the libFuzzer fuzzing harness" OFF)
 
+# Coverage instrumentation for the test targets (gcov/llvm-cov compatible).
+# Enable together with BUILD_TESTING=ON; the CI coverage job uses gcovr to turn
+# the raw .gcda/.gcno data into a report filtered to markus.h.
+option(MARKUS_ENABLE_COVERAGE "Instrument the test targets for code coverage" OFF)
+
 # Profile build type support (for gprof)
 set(CMAKE_CXX_FLAGS_PROFILE "${CMAKE_CXX_FLAGS_PROFILE} -pg")
 
@@ -106,6 +111,27 @@ if(BUILD_TESTING)
       DISCOVERY_TIMEOUT 30
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     )
+  endif()
+
+  # Coverage instrumentation: apply --coverage to the test executables only
+  # (the library is header-only, so markus.h is covered through the tests).
+  if(MARKUS_ENABLE_COVERAGE)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      # -fprofile-abs-path is GCC-only; clang records absolute paths by default.
+      set(_markus_coverage_flags --coverage -O0 -g)
+      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        list(APPEND _markus_coverage_flags -fprofile-abs-path)
+      endif()
+      foreach(_markus_test_target test_markus test_gfm)
+        if(TARGET ${_markus_test_target})
+          target_compile_options(${_markus_test_target} PRIVATE ${_markus_coverage_flags})
+          target_link_options(${_markus_test_target} PRIVATE --coverage)
+        endif()
+      endforeach()
+    else()
+      message(WARNING "MARKUS_ENABLE_COVERAGE: unsupported compiler "
+                      "${CMAKE_CXX_COMPILER_ID}; coverage flags not added")
+    endif()
   endif()
 endif()
 

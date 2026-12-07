@@ -1,5 +1,8 @@
 # markus
 
+[![CI](https://github.com/cristianadam/markus/actions/workflows/ci.yml/badge.svg)](https://github.com/cristianadam/markus/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/cristianadam/markus/graph/badge.svg)](https://codecov.io/gh/cristianadam/markus)
+
 Vibe coded single-header C++20 Markdown parser that converts Markdown 
 to HTML. Implements the [CommonMark specification](https://spec.commonmark.org/) 
 with zero external dependencies.

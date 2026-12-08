@@ -92,3 +92,55 @@ jobs:
           # Required only for private repositories.
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
+
+  fil-c:
+    # Builds and runs the whole test suite under Fil-C (runtime memory safety:
+    # InvisiCaps + FUGC), then runs a short mutation-fuzzing session with the
+    # Fil-C-built harness. Complements the ASan/UBSan fuzzing above: a second,
+    # independent memory-safety runtime checking the same code.
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            curl ca-certificates xz-utils patchelf libc6-dev binutils \
+            cmake ninja-build git python3
+
+      - name: Install Fil-C
+        run: |
+          curl -fsSL -o /tmp/filc.tar.xz \
+            https://github.com/pizlonator/fil-c/releases/download/v0.687/filc-0.687-linux-x86_64.tar.xz
+          mkdir /opt/filc
+          tar xJf /tmp/filc.tar.xz -C /opt/filc --strip-components=1
+          rm /tmp/filc.tar.xz
+          cd /opt/filc && ./setup.sh
+          echo /opt/filc/build/bin >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Trust the checkout for git (FetchContent clones as another uid)
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build and test under Fil-C
+        run: |
+          cmake -S . -B build-filc -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DCMAKE_CXX_COMPILER=/opt/filc/build/bin/clang++ \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
+          cmake --build build-filc --target main test_markus -j"$(nproc)"
+          MARKUS_MAIN="$PWD/build-filc/main" \
+            ctest --test-dir build-filc -j"$(nproc)" --output-on-failure
+
+      - name: Fuzz under Fil-C
+        run: |
+          /opt/filc/build/bin/clang++ -std=c++20 -O1 -I. \
+            -DMARKUS_FUZZ_STANDALONE fuzz/fuzz_markus.cc -o build-filc/fuzz_fil
+          python3 fil-c-check/fuzz_fil.py build-filc/fuzz_fil fuzz/corpus 120
+          test -z "$(ls -A build-filc/crashes 2>/dev/null)" || {
+            echo "Fil-C fuzzing found crashes:"; ls -la build-filc/crashes; exit 1; }

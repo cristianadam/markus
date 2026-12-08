@@ -12,9 +12,10 @@ _Vibe coded with Claude Opus 4.5 and Opencode (qwen 3.6 35b)_
 > [!CAUTION]
 > DO NOT USE IN PRODUCTION. This is vibe coded and has not been reviewed by a
 > human. Memory safety has been checked with fuzzing (AddressSanitizer +
-> UndefinedBehaviorSanitizer under both libFuzzer and AFL++; see
-> [Fuzzing](#fuzzing)), which found no issues — but fuzzing finds bugs, it does
-> not prove their absence.
+> UndefinedBehaviorSanitizer under both libFuzzer and AFL++, plus the full test
+> suite and a mutation-fuzzing session under [Fil-C](#fil-c-runtime-memory-safety),
+> a runtime memory-safe C/C++ toolchain; see [Fuzzing](#fuzzing)), which found
+> no issues — but fuzzing finds bugs, it does not prove their absence.
 
 ## Features
 
@@ -357,6 +358,42 @@ BUILDDIR=build-fuzz ./fuzz/run_fuzz.sh libfuzzer
 `fuzz/corpus/` holds the seed inputs and `fuzz/fuzzing_dictionary` the fuzzer
 dictionary; `fuzz/run_fuzz.sh` wraps the build-and-run commands
 (`replay` | `libfuzzer` | `afl`).
+
+## Fil-C: runtime memory safety
+
+As a second, independent memory-safety check, the whole project is also built
+and run with [Fil-C](https://fil-c.org) (clang 20.1.8 / Fil-C 0.687), a
+memory-safe C/C++ toolchain that checks every pointer access and allocation at
+run time (InvisiCaps + a concurrent garbage collector) instead of with
+compile-time instrumentation like ASan. CI (the `fil-c` job) does two things
+with it:
+
+1. **Builds and runs the full test suite** (all 722 tests: CommonMark spec,
+   streaming, `DetailsBlock`, robustness) with Fil-C's `clang++` — every
+   parser and renderer access runs under the runtime checks.
+2. **Fuzzes**: the standalone fuzz harness (`fuzz/fuzz_markus.cc`, see above)
+   is built with Fil-C and driven by a mutation loop
+   (`fil-c-check/fuzz_fil.py`) over the seed corpus; any Fil-C safety panic
+   fails the job.
+
+This is complementary to the ASan/UBSan fuzzing above, not a replacement: it
+loses coverage-guided feedback (libFuzzer/AFL instrumentation does not compose
+with Fil-C's runtime), so it explores fewer inputs per second, but it checks
+memory with a different mechanism — no redzones, per-access capability checks.
+No issues were found: 722/722 tests pass and a 30,000+ run mutation-fuzzing
+session produced no panics.
+
+To reproduce locally (Linux aarch64/x86_64; the CI job uses the same steps):
+
+```bash
+docker build -f fil-c-check/Dockerfile -t markus-filc .
+# Build + full test suite + a short mutation-fuzzing session (fil-c-check/in-container.sh)
+docker run --rm -v "$PWD:/src" markus-filc
+```
+
+Note: Fil-C's `-O3` is pathologically slow on the large test translation unit
+(>15 min), so the CI job builds at `-O2`; the optimization level does not
+affect Fil-C's runtime checks.
 
 ## Supported Markdown Features
 

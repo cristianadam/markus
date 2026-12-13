@@ -3,24 +3,16 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cctype>
-#include <charconv>
 #include <cstdint>
-#include <cstring>
-#include <deque>
 #include <format>
 #include <functional>
-#include <list>
 #include <map>
-#include <memory>
-#include <memory_resource>
+#include <optional>
 #include <ranges>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -30,98 +22,13 @@ namespace markus {
 // =============================================================================
 // Memory Management / Allocation Model
 // =============================================================================
-// All parser containers are std::pmr types using the default PMR resource
-// (std::pmr::get_default_resource(), i.e. new/delete). Every allocation is
-// owned by the Document (or the returned std::pmr::string) and is freed when
-// that object is destroyed - memory does not accumulate across Parse() calls.
-// The one exception is transient parse state (container contents re-parsed by
-// nested parsers, their line tables, paragraph text awaiting inline parsing):
-// Parse() bump-allocates it from a std::pmr::monotonic_buffer_resource that is
-// released before Parse() returns; nothing in the Document refers to it.
-//
-// A Document is self-contained: every string_view it exposes (Text and
-// HtmlInline nodes, decoded entities) refers to storage owned by the Document
-// itself (Document::string_storage), so the original Markdown input does NOT
-// need to outlive the Document. Two Documents are independent; holding several
-// at once is safe.
-//
-// Note: callers may install a process-wide default PMR resource via
-// std::pmr::set_default_resource(); the containers above will then allocate
-// from it, and its lifetime semantics apply to Documents as well.
+// Standard containers with the default allocator; the Document owns every
+// allocation, is self-contained (nodes own their strings), and is Safe C++ clean.
 
-// Lightweight result type optimized for parser functions.
-// Replaces std::optional<T> to avoid overhead from type tracking
-// and enable better compiler optimization for in-place construction.
-// Key benefit: avoids double-check pattern (has_value + dereference)
-// and enables emplace_back with in_place_type for variant containers.
+// "Maybe a value" result type used by the parser; std::optional provides the
+// same API surface as the old hand-rolled storage (not Safe C++-legal).
 template <typename T>
-struct Result {
-  bool has_value = false;
-  alignas(T) unsigned char storage[sizeof(T)]{};
-
-  Result() = default;
-  Result(const Result&) = delete;
-  Result& operator=(const Result&) = delete;
-
-  // Moves are exception-safe: the value is moved into a temporary first, so a
-  // throwing move leaves both operands in a valid state (this one empty).
-  Result(Result&& other) : has_value(false) {
-    if (other.has_value) {
-      T tmp = std::move(*reinterpret_cast<T*>(other.storage));
-      new (storage) T(std::move(tmp));
-      other.has_value = false;
-      has_value = true;
-    }
-  }
-
-  Result& operator=(Result&& other) {
-    if (this != &other) {
-      if (other.has_value) {
-        T tmp = std::move(*reinterpret_cast<T*>(other.storage));
-        if (has_value) {
-          reinterpret_cast<T*>(storage)->~T();
-          has_value = false;
-        }
-        new (storage) T(std::move(tmp));
-        other.has_value = false;
-        has_value = true;
-      } else if (has_value) {
-        reinterpret_cast<T*>(storage)->~T();
-        has_value = false;
-      }
-    }
-    return *this;
-  }
-
-  Result(T&& value) {
-    new (storage) T(std::move(value));
-    has_value = true;
-  }
-
-  ~Result() {
-    if (has_value) {
-      reinterpret_cast<T*>(storage)->~T();
-    }
-  }
-
-  template <typename... Args>
-  static Result emplace(Args&&... args) {
-    Result r;
-    new (r.storage) T(std::forward<Args>(args)...);
-    r.has_value = true;
-    return r;
-  }
-
-  static Result none() { return Result{}; }
-
-  explicit operator bool() const { return has_value; }
-  T& operator*() { return *reinterpret_cast<T*>(storage); }
-  const T& operator*() const { return *reinterpret_cast<const T*>(storage); }
-  T* operator->() { return reinterpret_cast<T*>(storage); }
-  const T* operator->() const { return reinterpret_cast<const T*>(storage); }
-  T& value() { return *reinterpret_cast<T*>(storage); }
-  const T& value() const { return *reinterpret_cast<const T*>(storage); }
-};
+using Result = std::optional<T>;
 
 // =============================================================================
 // Forward Declarations
@@ -235,19 +142,16 @@ inline std::string_view NodeTypeToString(NodeType type) {
 // =============================================================================
 
 using InlineNodeId = uint32_t;
-using BlockNodeId = uint32_t;
 constexpr InlineNodeId kInvalidInlineNodeId = ~uint32_t(0);
-constexpr BlockNodeId kInvalidBlockNodeId = ~uint32_t(0);
 
 // =============================================================================
 // Inline Node Definitions
 // =============================================================================
 
 struct Text {
-  // Non-owning view. Always refers to storage owned by the enclosing
-  // Document (its string_storage), never to the original Markdown input.
-  // Valid for the lifetime of that Document.
-  std::string_view content;
+  // Owns its text (Safe C++ forbids view fields in classes that also own
+  // memory), so the Document remains self-contained.
+  std::string content;
 
   explicit Text(std::string_view c) : content(c) {}
   Text() = default;
@@ -258,22 +162,22 @@ struct SoftBreak {};
 struct HardBreak {};
 
 struct Code {
-  std::pmr::string content;
+  std::string content;
 
-  explicit Code(std::pmr::string c) : content(std::move(c)) {}
+  explicit Code(std::string c) : content(std::move(c)) {}
   Code() = default;
 };
 
 struct Emphasis {
-  std::pmr::vector<InlineNodeId> children;
+  std::vector<InlineNodeId> children;
 };
 
 struct Strong {
-  std::pmr::vector<InlineNodeId> children;
+  std::vector<InlineNodeId> children;
 };
 
 struct Strikethrough {
-  std::pmr::vector<InlineNodeId> children;
+  std::vector<InlineNodeId> children;
 };
 
 // LaTeX math span (the `latexmath` extension, mirroring md4c's
@@ -284,29 +188,28 @@ struct Strikethrough {
 // collapsed to a single space (a soft line break becomes a space, as for
 // regular text). `display` is true when the span was delimited by `$$`.
 struct Math {
-  std::pmr::string content;
+  std::string content;
   bool display = false;
 
   Math() = default;
-  Math(std::pmr::string c, bool d) : content(std::move(c)), display(d) {}
+  Math(std::string c, bool d) : content(std::move(c)), display(d) {}
 };
 
 struct Link {
-  std::pmr::string destination;
-  std::pmr::string title;
-  std::pmr::vector<InlineNodeId> children;
+  std::string destination;
+  std::string title;
+  std::vector<InlineNodeId> children;
 };
 
 struct Image {
-  std::pmr::string destination;
-  std::pmr::string title;
-  std::pmr::string alt_text;
+  std::string destination;
+  std::string title;
+  std::string alt_text;
 };
 
 struct HtmlInline {
-  // Non-owning view, same lifetime contract as Text::content (owned by the
-  // enclosing Document, never the original Markdown input).
-  std::string_view content;
+  // Owns its text, same contract as Text::content.
+  std::string content;
 
   explicit HtmlInline(std::string_view c) : content(c) {}
   HtmlInline() = default;
@@ -321,31 +224,37 @@ using InlineNode = std::variant<Text, SoftBreak, HardBreak, Code, Emphasis,
 // Block Node Definitions
 // =============================================================================
 
+// Variant type for block content; declared before the mutually recursive block
+// structs, which only need it complete where the variant is instantiated.
+using BlockNode = std::variant<Paragraph, Heading, ThematicBreak, CodeBlock,
+                               DetailsBlock, HtmlBlock, BlockQuote, List,
+                               ListItem, Table>;
+
 struct Paragraph {
-  std::pmr::vector<InlineNodeId> children;
-  std::pmr::string raw_content;  // Temporary storage for inline parsing
+  std::vector<InlineNodeId> children;
+  std::string raw_content;  // Temporary storage for inline parsing
 };
 
 struct Heading {
   int level = 1;  // 1-6
-  std::pmr::vector<InlineNodeId> children;
-  std::pmr::string raw_content;  // Temporary storage for inline parsing
+  std::vector<InlineNodeId> children;
+  std::string raw_content;  // Temporary storage for inline parsing
 
   Heading() = default;
-  Heading(int lvl, std::pmr::string content)
+  Heading(int lvl, std::string content)
       : level(lvl), raw_content(std::move(content)) {}
 };
 
 struct ThematicBreak {};
 
 struct CodeBlock {
-  std::pmr::string info_string;  // Language hint (e.g., "cpp", "python")
-  std::pmr::string content;
+  std::string info_string;  // Language hint (e.g., "cpp", "python")
+  std::string content;
   bool is_fenced = false;
   char fence_char = 0;  // '`' or '~' when fenced, 0 for indented code blocks
 
   CodeBlock() = default;
-  CodeBlock(std::pmr::string info, std::pmr::string content, bool fenced,
+  CodeBlock(std::string info, std::string content, bool fenced,
             char fence = 0)
       : info_string(std::move(info)),
         content(std::move(content)),
@@ -353,37 +262,26 @@ struct CodeBlock {
         fence_char(fence) {}
 };
 
-// A GitHub-style collapsible `<details>` section. Produced when a type-6 HTML
-// block starts with a `<details>` tag; the block then consumes lines until the
-// matching `</details>` line (blank lines do not terminate it, unlike other
-// type-6 HTML blocks). `summary` holds the block nodes parsed from the optional
-// `<summary>` child (the text between the end of the opening `<summary ...>`
-// tag and the `</summary>` line); `children` are the block nodes parsed from
-// the section body (the text between the end of `</summary>` (or the opening
-// tag) and the `</details>` line). Both are markdown, stored in the document's
-// block pool, so the summary supports the same block/inline markup as the
-// body. `attributes` are the (name, value) pairs of the opening
-// `<details ...>` tag in document order (boolean attributes have an empty
-// value), so consumers can react to markup like `<details data-tool>` without
-// lossy workarounds.
-struct DetailsBlock {
-  std::pmr::vector<BlockNodeId> summary;
-  std::pmr::vector<BlockNodeId> children;
-  bool closed = false;  // false when the input ended before </details>
-  std::pmr::vector<std::pair<std::pmr::string, std::pmr::string>> attributes;
-};
-
 struct HtmlBlock {
-  std::pmr::string content;
+  std::string content;
   int block_type = 0;  // CommonMark HTML block type (1-7)
 
   HtmlBlock() = default;
-  HtmlBlock(std::pmr::string content, int type)
+  HtmlBlock(std::string content, int type)
       : content(std::move(content)), block_type(type) {}
 };
 
+// A GitHub-style collapsible `<details>` section; `summary`/`children` hold the
+// parsed <summary>/body block nodes, `attributes` the opening tag's attributes.
+struct DetailsBlock {
+  std::vector<BlockNode> summary;
+  std::vector<BlockNode> children;
+  bool closed = false;  // false when the input ended before </details>
+  std::vector<std::pair<std::string, std::string>> attributes;
+};
+
 struct ListItem {
-  std::pmr::vector<BlockNodeId> children;
+  std::vector<BlockNode> children;
   bool is_tight = true;
 
   // GFM `tasklist` extension. Set when this item's first line began with a
@@ -399,25 +297,13 @@ struct List {
   char delimiter = '.';    // '.' or ')' for ordered lists
   char bullet_char = '-';  // '-', '+', or '*' for unordered lists
   bool is_tight = true;
-  std::pmr::vector<ListItem> items;
+  std::vector<ListItem> items;
 
   List() = default;
+  // Defined after ListItem is complete (the vector<ListItem> member's
+  // destructor needs it; see below the struct definitions).
   List(bool ordered, int start_num, char delim, char bullet, bool tight,
-       std::pmr::vector<ListItem> items)
-      : is_ordered(ordered),
-        start(start_num),
-        delimiter(delim),
-        bullet_char(bullet),
-        is_tight(tight),
-        items(std::move(items)) {}
-};
-
-struct BlockQuote {
-  std::pmr::vector<BlockNodeId> children;
-
-  BlockQuote() = default;
-  explicit BlockQuote(std::pmr::vector<BlockNodeId> children)
-      : children(std::move(children)) {}
+       std::vector<ListItem> items);
 };
 
 // Column alignment for GFM tables (GFM `table` extension).
@@ -429,142 +315,65 @@ enum class TableAlign : uint8_t {
 };
 
 struct TableCell {
-  std::pmr::string raw_content;  // Cell text; inlines parsed in the 3rd pass
-  std::pmr::vector<InlineNodeId> children;
+  std::string raw_content;  // Cell text; inlines parsed in the 3rd pass
+  std::vector<InlineNodeId> children;
 
   TableCell() = default;
-  explicit TableCell(std::pmr::string content)
+  explicit TableCell(std::string content)
       : raw_content(std::move(content)) {}
 };
 
 struct TableRow {
   bool is_header = false;
-  std::pmr::vector<TableCell>
+  std::vector<TableCell>
       cells;  // Always padded to the table's column count
 };
 
 struct Table {
-  std::pmr::vector<TableAlign> alignments;  // Size == number of columns
-  std::pmr::vector<TableRow> rows;          // rows[0] is the header row
+  std::vector<TableAlign> alignments;  // Size == number of columns
+  std::vector<TableRow> rows;          // rows[0] is the header row
 };
 
-// Variant type for block content
-using BlockNode = std::variant<Paragraph, Heading, ThematicBreak, CodeBlock,
-                               DetailsBlock, HtmlBlock, BlockQuote, List,
-                               ListItem, Table>;
+struct BlockQuote {
+  std::vector<BlockNode> children;
+
+  BlockQuote() = default;
+  explicit BlockQuote(std::vector<BlockNode> children)
+      : children(std::move(children)) {}
+};
+
+inline List::List(bool ordered, int start_num, char delim, char bullet,
+                  bool tight, std::vector<ListItem> items)
+    : is_ordered(ordered),
+      start(start_num),
+      delimiter(delim),
+      bullet_char(bullet),
+      is_tight(tight),
+      items(std::move(items)) {}
 
 // Link reference definitions: normalized label -> (destination, title).
 // An ordered map (with transparent string_view lookup) keeps both insertion
 // and lookup O(log n); a sorted vector made each insertion O(n), so many
 // definitions parsed quadratically.
 using LinkRefMap =
-    std::pmr::map<std::pmr::string,
-                  std::pair<std::pmr::string, std::pmr::string>, std::less<>>;
+    std::map<std::string,
+                  std::pair<std::string, std::string>, std::less<>>;
 
-// Parsed Markdown AST.
-//
-// Lifetime: a Document is self-contained. All inline text (Text and
-// HtmlInline nodes) and decoded entities reference storage owned by this
-// Document (see string_storage below), so the original Markdown input does
-// NOT need to outlive the Document. All memory is released when the Document
-// is destroyed; holding multiple Documents simultaneously is safe.
+// Parsed Markdown AST. A self-contained Document: every node owns its strings,
+// so the input need not outlive it and copies are plain deep copies.
 struct Document {
-  std::pmr::vector<BlockNode> children;
+  std::vector<BlockNode> children;
 
   // Link reference definitions (label -> (destination, title))
   LinkRefMap link_references;
-
-  // Storage for decoded strings (entities, escapes) that inline nodes view into
-  // Using deque to avoid reference invalidation on growth
-  std::deque<std::pmr::string> string_storage;
 
   // Node pools for compact storage - nodes are referenced by ID (index).
   // inline_nodes may also hold a few unreferenced slots (nodes dropped while
   // resolving emphasis, links and math); walk the tree from the block nodes
   // rather than iterating the pool.
-  std::pmr::vector<InlineNode> inline_nodes;
-  std::pmr::vector<BlockNode> block_nodes;
+  std::vector<InlineNode> inline_nodes;
 
   Document() = default;
-  Document(Document&&) = default;
-  Document& operator=(Document&&) = default;
-
-  // Copying is a deep copy: the Text/HtmlInline views of the copy are
-  // re-pointed into the copy's own string_storage, so the copy stays valid
-  // after the original is destroyed. (A member-wise copy would leave them
-  // viewing the original's storage.) Moving keeps the views valid as is,
-  // since a deque move does not relocate its elements.
-  Document(const Document& other)
-      : children(other.children),
-        link_references(other.link_references),
-        string_storage(other.string_storage),
-        inline_nodes(other.inline_nodes),
-        block_nodes(other.block_nodes) {
-    RebaseViews(other);
-  }
-
-  Document& operator=(const Document& other) {
-    if (this != &other) *this = Document(other);
-    return *this;
-  }
-
-  // Add a block to the pool and return its ID
-  BlockNodeId AddBlock(BlockNode&& node) {
-    BlockNodeId id = static_cast<BlockNodeId>(block_nodes.size());
-    block_nodes.push_back(std::move(node));
-    return id;
-  }
-
- private:
-  // After copying `source`, re-point every inline view that refers into one
-  // of source's storage strings at the same offset of the corresponding copy.
-  void RebaseViews(const Document& source) {
-    struct Chunk {
-      const char* begin;
-      size_t size;
-      size_t index;
-    };
-    std::vector<Chunk> chunks;
-    chunks.reserve(source.string_storage.size());
-    for (size_t i = 0; i < source.string_storage.size(); ++i) {
-      const std::pmr::string& str = source.string_storage[i];
-      if (!str.empty()) chunks.push_back({str.data(), str.size(), i});
-    }
-    std::sort(chunks.begin(), chunks.end(), [](const Chunk& a, const Chunk& b) {
-      return std::less<const char*>()(a.begin, b.begin);
-    });
-    auto rebase = [&](std::string_view& view) {
-      if (view.empty()) {
-        view = std::string_view();
-        return;
-      }
-      // Last chunk starting at or before the view.
-      auto it = std::upper_bound(chunks.begin(), chunks.end(), view.data(),
-                                 [](const char* p, const Chunk& c) {
-                                   return std::less<const char*>()(p, c.begin);
-                                 });
-      if (it != chunks.begin()) {
-        const Chunk& c = *std::prev(it);
-        uintptr_t p = reinterpret_cast<uintptr_t>(view.data());
-        uintptr_t b = reinterpret_cast<uintptr_t>(c.begin);
-        size_t offset = static_cast<size_t>(p - b);
-        if (p >= b && offset <= c.size && view.size() <= c.size - offset) {
-          view = std::string_view(string_storage[c.index].data() + offset,
-                                  view.size());
-          return;
-        }
-      }
-      // Not in the source's storage (not expected): give the copy its own.
-      view = string_storage.emplace_back(view);
-    };
-    for (InlineNode& node : inline_nodes) {
-      if (auto* text = std::get_if<Text>(&node)) {
-        rebase(text->content);
-      } else if (auto* html = std::get_if<HtmlInline>(&node)) {
-        rebase(html->content);
-      }
-    }
-  }
 };
 
 // =============================================================================
@@ -629,10 +438,16 @@ inline constexpr auto kEscapeTableV2 = MakeEscapeTable();
 inline constexpr auto MakeHexDigitTable() {
   std::array<char, 256> table{};
   for (int i = 0; i < 16; ++i) {
-    table[i] = "0123456789ABCDEF"[i];
-    table[i + 16] = "0123456789abcdef"[i];
-    table[i + 32] = "0123456789ABCDEF"[i];
-    table[i + 48] = "0123456789ABCDEF"[i];
+    // Digits computed arithmetically: Safe C++ refuses indexing a string
+    // literal (a C array) even for reading.
+    char upper = i < 10 ? static_cast<char>('0' + i)
+                        : static_cast<char>('A' + i - 10);
+    char lower = i < 10 ? static_cast<char>('0' + i)
+                        : static_cast<char>('a' + i - 10);
+    table[i] = upper;
+    table[i + 16] = lower;
+    table[i + 32] = upper;
+    table[i + 48] = upper;
   }
   return table;
 }
@@ -655,47 +470,67 @@ inline constexpr auto kEscapeLens = MakeEscapeLens();
 // Optimized HTML Escaping - In-place variant (hot path)
 // =============================================================================
 
-// Writes escaped HTML directly to output buffer - eliminates temp string
-// allocation. Scans 8 bytes at a time with a SWAR test for the four special
-// characters ('&', '<', '>', '"'), then locates the exact byte with a short
-// loop (endian-independent).
-inline void EscapeHtmlTo(std::string_view text, std::pmr::string& out) {
+// Writes escaped HTML directly to output buffer; long spans use
+// std::string_view::find (vectorized memchr), short spans a byte-by-byte scan.
+inline void EscapeHtmlTo(std::string_view text, std::string& out) {
   const size_t len = text.size();
-  if (len == 0) return;
-  const char* data = text.data();
-  constexpr uint64_t kOnes = 0x0101010101010101ULL;
-  constexpr uint64_t kHighs = 0x8080808080808080ULL;
-  auto has_byte = [](uint64_t word, char c) {
-    uint64_t v = word ^ (kOnes * static_cast<unsigned char>(c));
-    return (v - kOnes) & ~v & kHighs;
-  };
-  size_t i = 0;
 
+  // Fast path: find-based scan for spans long enough to amortize the four
+  // find() calls. Produces byte-identical output to the table scan below.
+  if (len >= 48) {
+    size_t i = 0;
+    while (i < len) {
+      size_t amp = text.find('&', i);
+      size_t lt = text.find('<', i);
+      size_t gt = text.find('>', i);
+      size_t qt = text.find('"', i);
+      size_t best = std::string_view::npos;
+      if (amp != std::string_view::npos) best = amp;
+      if (lt != std::string_view::npos && lt < best) best = lt;
+      if (gt != std::string_view::npos && gt < best) best = gt;
+      if (qt != std::string_view::npos && qt < best) best = qt;
+      if (best == std::string_view::npos) {
+        // No escape characters left: append the remainder and finish.
+        out.append(text.substr(i));
+        return;
+      }
+      if (best > i) {
+        out.append(text.substr(i, best - i));
+      }
+      switch (text[best]) {
+        case '&':
+          out.append("&amp;");
+          break;
+        case '<':
+          out.append("&lt;");
+          break;
+        case '>':
+          out.append("&gt;");
+          break;
+        default:
+          out.append("&quot;");
+          break;
+      }
+      i = best + 1;
+    }
+    return;
+  }
+
+  size_t i = 0;
   while (i < len) {
     size_t start = i;
-    // Skip whole 8-byte words that contain no special character
-    while (i + 8 <= len) {
-      uint64_t word;
-      std::memcpy(&word, data + i, sizeof(word));
-      if (has_byte(word, '&') | has_byte(word, '<') | has_byte(word, '>') |
-          has_byte(word, '"')) {
-        break;
-      }
-      i += 8;
-    }
-    // Locate the special character (within the flagged word, or in the tail)
-    while (i < len && !kEscapeTableV2[static_cast<unsigned char>(data[i])]) {
+    while (i < len && !kEscapeTableV2[static_cast<unsigned char>(text[i])]) {
       ++i;
     }
 
     // Batch copy safe span
     if (i > start) {
-      out.append(data + start, i - start);
+      out.append(text.substr(start, i - start));
     }
 
     // Handle escaped character
     if (i < len) {
-      uint8_t e = kEscapeTableV2[static_cast<unsigned char>(data[i])];
+      uint8_t e = kEscapeTableV2[static_cast<unsigned char>(text[i])];
       switch (e) {
         case 1:
           out.append("&amp;");
@@ -719,15 +554,8 @@ inline void EscapeHtmlTo(std::string_view text, std::pmr::string& out) {
 // GFM tagfilter (Disallowed Raw HTML) extension
 // =============================================================================
 
-// The GFM `tagfilter` extension filters a fixed set of HTML tags out of raw
-// HTML by replacing their leading '<' with the entity "&lt;", since these tags
-// change how the surrounding rendered Markdown is interpreted (see the GFM
-// spec, "Disallowed Raw HTML (extension)").
-//
-// Note: URL scheme filtering (e.g. blocking `javascript:` in link/image hrefs)
-// is intentionally out of scope here, matching cmark-gfm/GFM, which also only
-// percent-escape hrefs rather than inspect their scheme. Sanitising link
-// schemes is a consumer / HTML-sanitiser concern.
+// The GFM `tagfilter` extension escapes the leading '<' of a fixed set of HTML
+// tags (e.g. <title>, <style>); URL scheme filtering is out of scope (as in GFM).
 namespace tagfilter {
 
 // Tags filtered by the GFM tagfilter extension.
@@ -784,7 +612,7 @@ inline bool IsDisallowedTag(std::string_view data) {
 // (matching cmark-gfm's `filter_html_block`). All other content is emitted
 // verbatim.
 inline void RenderFilteredHtmlBlock(std::string_view content,
-                                    std::pmr::string& out) {
+                                    std::string& out) {
   const size_t len = content.size();
   size_t pos = 0;
   while (pos < len) {
@@ -826,31 +654,18 @@ inline constexpr auto MakeUrlSafeTable() {
 
 inline constexpr auto kSafeTable = MakeUrlSafeTable();
 
-inline void EncodeUrlTo(std::string_view url, std::pmr::string& out) {
+inline void EncodeUrlTo(std::string_view url, std::string& out) {
   size_t i = 0;
   const size_t len = url.size();
 
   while (i < len) {
     size_t start = i;
-    // 8-wide unrolled scan for safe characters
-    while (i + 7 < len) {
-      if (!kSafeTable[static_cast<unsigned char>(url[i])]) break;
-      if (!kSafeTable[static_cast<unsigned char>(url[i + 1])]) break;
-      if (!kSafeTable[static_cast<unsigned char>(url[i + 2])]) break;
-      if (!kSafeTable[static_cast<unsigned char>(url[i + 3])]) break;
-      if (!kSafeTable[static_cast<unsigned char>(url[i + 4])]) break;
-      if (!kSafeTable[static_cast<unsigned char>(url[i + 5])]) break;
-      if (!kSafeTable[static_cast<unsigned char>(url[i + 6])]) break;
-      if (!kSafeTable[static_cast<unsigned char>(url[i + 7])]) break;
-      i += 8;
-    }
-    while (i < len) {
-      if (!kSafeTable[static_cast<unsigned char>(url[i])]) break;
+    while (i < len && kSafeTable[static_cast<unsigned char>(url[i])]) {
       ++i;
     }
 
     if (i > start) {
-      out.append(url.data() + start, i - start);
+      out.append(url.substr(start, i - start));
     }
 
     if (i < len) {
@@ -864,33 +679,8 @@ inline void EncodeUrlTo(std::string_view url, std::pmr::string& out) {
 }
 
 // =============================================================================
-// Integer formatting with std::to_chars (no allocation)
-// =============================================================================
-
-inline char* AppendIntToBuffer(int value, char* buf) {
-  auto [ptr, ec] = std::to_chars(buf, buf + 12, value);
-  return ptr;
-}
-
-// =============================================================================
 // Helper Functions
 // =============================================================================
-
-inline size_t FindFirstSpecialChar(const char* data, size_t len,
-                                   const uint8_t* special_table) {
-  auto it = std::find_if(data, data + len, [special_table](char c) {
-    return special_table[static_cast<unsigned char>(c)];
-  });
-  return static_cast<size_t>(it - data);
-}
-
-inline size_t FindFirstUnsafeChar(const char* data, size_t len,
-                                  const uint8_t* safe_table) {
-  auto it = std::find_if(data, data + len, [safe_table](char c) {
-    return !safe_table[static_cast<unsigned char>(c)];
-  });
-  return static_cast<size_t>(it - data);
-}
 
 // Check if a span contains only blank characters (space, tab, \r, \n)
 // C++20: uses std::ranges::all_of for clean short-circuiting
@@ -899,68 +689,6 @@ inline bool IsSpanBlank(std::string_view sv) {
     unsigned char uc = static_cast<unsigned char>(c);
     return uc == ' ' || uc == '\t' || uc == '\n' || uc == '\r';
   });
-}
-
-// Legacy overload for raw pointer + length (deprecated - use string_view
-// version)
-inline bool IsSpanBlank(const char* data, size_t len) {
-  return std::ranges::all_of(std::string_view(data, len), [](char c) {
-    unsigned char uc = static_cast<unsigned char>(c);
-    return uc == ' ' || uc == '\t' || uc == '\n' || uc == '\r';
-  });
-}
-
-inline std::pair<size_t, bool> ScanForLinesAndNulls(const char* data,
-                                                    size_t len) {
-  size_t line_count = 0;
-  bool has_nulls = false;
-  for (size_t i = 0; i < len; ++i) {
-    char c = data[i];
-    if (c == '\n') {
-      ++line_count;
-    } else if (c == '\r') {
-      ++line_count;
-      if (i + 1 < len && data[i + 1] == '\n') {
-        ++i;  // Skip the \n in \r\n
-      }
-    } else if (c == '\0') {
-      has_nulls = true;
-    }
-  }
-  return {line_count, has_nulls};
-}
-
-// Find next line ending (\n or \r) starting from pos
-// Returns position of line ending, or len if not found
-inline size_t FindNextLineEnding(const char* data, size_t len, size_t start) {
-  size_t i = start;
-  // Process 8 bytes at a time
-  for (; i + 8 <= len; i += 8) {
-    // Check 8 bytes for line endings
-    bool found = false;
-    for (size_t j = 0; j < 8; ++j) {
-      char c = data[i + j];
-      if (c == '\n' || c == '\r') {
-        found = true;
-        break;
-      }
-    }
-    if (found) {
-      // Find exact position
-      for (size_t j = i; j < i + 8 && j < len; ++j) {
-        if (data[j] == '\n' || data[j] == '\r') {
-          return j;
-        }
-      }
-    }
-  }
-  // Handle remaining bytes
-  for (; i < len; ++i) {
-    if (data[i] == '\n' || data[i] == '\r') {
-      return i;
-    }
-  }
-  return len;
 }
 
 // Check if a character is ASCII punctuation
@@ -1468,36 +1196,30 @@ inline size_t IsUnicodeWhitespaceAt(std::string_view s, size_t pos) {
 }
 
 // Convert a Unicode code point to UTF-8
-// Uses fixed buffer to avoid multiple string reallocations
-inline std::pmr::string CodePointToUtf8(uint32_t cp) {
-  char buf[4];
-  size_t len;
-
+inline std::string CodePointToUtf8(uint32_t cp) {
   if (cp == 0 || cp >= 0x110000 || (cp >= 0xD800 && cp <= 0xDFFF))
       [[unlikely]] {
     // Null, out-of-range or surrogate (not encodable in valid UTF-8) code
     // point - use replacement character U+FFFD
     return "\xEF\xBF\xBD";
-  } else if (cp < 0x80) {
-    buf[0] = static_cast<char>(cp);
-    len = 1;
-  } else if (cp < 0x800) {
-    buf[0] = static_cast<char>(0xC0 | (cp >> 6));
-    buf[1] = static_cast<char>(0x80 | (cp & 0x3F));
-    len = 2;
-  } else if (cp < 0x10000) {
-    buf[0] = static_cast<char>(0xE0 | (cp >> 12));
-    buf[1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-    buf[2] = static_cast<char>(0x80 | (cp & 0x3F));
-    len = 3;
-  } else {
-    buf[0] = static_cast<char>(0xF0 | (cp >> 18));
-    buf[1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-    buf[2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-    buf[3] = static_cast<char>(0x80 | (cp & 0x3F));
-    len = 4;
   }
-  return std::pmr::string(buf, len);
+  std::string out;
+  if (cp < 0x80) {
+    out += static_cast<char>(cp);
+  } else if (cp < 0x800) {
+    out += static_cast<char>(0xC0 | (cp >> 6));
+    out += static_cast<char>(0x80 | (cp & 0x3F));
+  } else if (cp < 0x10000) {
+    out += static_cast<char>(0xE0 | (cp >> 12));
+    out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    out += static_cast<char>(0x80 | (cp & 0x3F));
+  } else {
+    out += static_cast<char>(0xF0 | (cp >> 18));
+    out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+    out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    out += static_cast<char>(0x80 | (cp & 0x3F));
+  }
+  return out;
 }
 
 // Simple Unicode case-folding for a code point
@@ -1577,7 +1299,7 @@ inline uint32_t UnicodeCaseFold(uint32_t cp) {
 // Writes the normalized label into `result` (replacing its contents), so
 // callers can reuse one buffer across lookups.
 inline void NormalizeLinkLabelInto(std::string_view label,
-                                   std::pmr::string& result) {
+                                   std::string& result) {
   // Fast path: check if label is ASCII-only (common case) using ranges::any_of
   bool all_ascii =
       !std::ranges::any_of(label, [](unsigned char c) { return c >= 0x80; });
@@ -1585,26 +1307,22 @@ inline void NormalizeLinkLabelInto(std::string_view label,
   result.clear();
 
   if (all_ascii) {
-    // Fast ASCII-only path: simple lowercase + whitespace collapse, written
-    // straight into a buffer sized for the worst case (no collapsing).
-    result.resize(label.size());
-    char* out = result.data();
-    size_t n = 0;
+    // Fast ASCII-only path: simple lowercase + whitespace collapse, appended
+    // straight into the result (std::string::operator+= is checked).
     bool in_whitespace = false;
     bool first = true;
     for (char c : label) {
       if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f') {
         if (!first && !in_whitespace) {
-          out[n++] = ' ';
+          result += ' ';
           in_whitespace = true;
         }
       } else {
-        out[n++] = static_cast<char>(CaseFold(static_cast<uint8_t>(c)));
+        result += static_cast<char>(CaseFold(static_cast<uint8_t>(c)));
         in_whitespace = false;
         first = false;
       }
     }
-    result.resize(n);
   } else {
     result.reserve(label.size());
     // Slow path: full Unicode handling
@@ -1672,16 +1390,16 @@ inline bool IsNormalizedLinkLabel(std::string_view label) {
   return true;
 }
 
-inline std::pmr::string NormalizeLinkLabel(std::string_view label) {
-  std::pmr::string result;
+inline std::string NormalizeLinkLabel(std::string_view label) {
+  std::string result;
   NormalizeLinkLabelInto(label, result);
   return result;
 }
 
 // HTML entity escaping - optimized with lookup table and batch copying
 // For in-place rendering (no temp allocation), use EscapeHtmlTo instead
-inline std::pmr::string EscapeHtml(std::string_view text) {
-  std::pmr::string result;
+inline std::string EscapeHtml(std::string_view text) {
+  std::string result;
   result.reserve(text.size() + text.size() / 8);
   EscapeHtmlTo(text, result);
   return result;
@@ -1689,8 +1407,8 @@ inline std::pmr::string EscapeHtml(std::string_view text) {
 
 // URL encoding for link destinations - optimized with in-place variant
 // Uses lookup table for O(1) character classification and precomputed hex table
-inline std::pmr::string EncodeUrl(std::string_view url) {
-  std::pmr::string result;
+inline std::string EncodeUrl(std::string_view url) {
+  std::string result;
   result.reserve(url.size() + url.size() / 4);
   EncodeUrlTo(url, result);
   return result;
@@ -1773,9 +1491,9 @@ inline size_t FindInsensitive(std::string_view hay, std::string_view needle) {
 // (data-tool, "true"), (class, "x"), (hidden, ""). Pairs are kept in document
 // order; boolean attributes have an empty value. Malformed input (a value
 // without a name, an unterminated quote) simply stops the parse.
-inline std::pmr::vector<std::pair<std::pmr::string, std::pmr::string>>
+inline std::vector<std::pair<std::string, std::string>>
 ParseTagAttributes(std::string_view tag) {
-  std::pmr::vector<std::pair<std::pmr::string, std::pmr::string>> attrs;
+  std::vector<std::pair<std::string, std::string>> attrs;
   auto is_space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
   size_t pos = 0;
   // Skip the leading '<' and the tag name.
@@ -1806,7 +1524,7 @@ ParseTagAttributes(std::string_view tag) {
         value = tag.substr(value_start, pos - value_start);
       }
     }
-    attrs.emplace_back(std::pmr::string(name), std::pmr::string(value));
+    attrs.emplace_back(std::string(name), std::string(value));
   }
   return attrs;
 }
@@ -1836,7 +1554,7 @@ inline int CountIndent(std::string_view line, int* consumed_chars = nullptr) {
 // `out`. Appending directly lets callers avoid materializing an intermediate
 // string when the result is immediately consumed.
 inline void AppendRemoveIndent(std::string_view line, int n,
-                               std::pmr::string& out) {
+                               std::string& out) {
   size_t i = 0;
   int removed = 0;
 
@@ -1862,11 +1580,11 @@ inline void AppendRemoveIndent(std::string_view line, int n,
     }
   }
 
-  out.append(line.data() + i, line.size() - i);
+  out.append(line.substr(i));
 }
 
-inline std::pmr::string RemoveIndent(std::string_view line, int n) {
-  std::pmr::string result;
+inline std::string RemoveIndent(std::string_view line, int n) {
+  std::string result;
   AppendRemoveIndent(line, n, result);
   return result;
 }
@@ -1875,7 +1593,7 @@ inline std::pmr::string RemoveIndent(std::string_view line, int n) {
 // with proper tab expansion. Returns true if the line had a > prefix, false
 // otherwise (and out is untouched). Fast path: bulk append when no tabs.
 inline bool AppendBlockQuoteContent(std::string_view line,
-                                    std::pmr::string& out) {
+                                    std::string& out) {
   size_t i = 0;
   int column = 0;
 
@@ -1941,7 +1659,7 @@ inline bool AppendBlockQuoteContent(std::string_view line,
 
   // Fast path: no tabs — bulk append the rest
   if (line.find('\t', i) == std::string_view::npos) {
-    out.append(line.data() + i, line.size() - i);
+    out.append(line.substr(i));
     return true;
   }
 
@@ -1965,18 +1683,18 @@ inline bool AppendBlockQuoteContent(std::string_view line,
 
 // Expand tabs to spaces (tab stops every 4 columns)
 // Optimized with fast path and batch copying
-inline std::pmr::string ExpandTabs(std::string_view line) {
+inline std::string ExpandTabs(std::string_view line) {
   // Fast path: no tabs present
   size_t first_tab = line.find('\t');
   if (first_tab == std::string_view::npos) {
-    return std::pmr::string(line);  // No tabs, zero-copy
+    return std::string(line);  // No tabs, zero-copy
   }
 
-  std::pmr::string result;
+  std::string result;
   result.reserve(line.size() + 16);  // Extra space for tab expansion
 
   // Copy everything before first tab
-  result.append(line.data(), first_tab);
+  result.append(line.substr(0, first_tab));
   int column = static_cast<int>(first_tab);
 
   for (size_t i = first_tab; i < line.size(); ++i) {
@@ -2259,7 +1977,7 @@ inline bool IsBlankLine(std::string_view line) {
   };
   // Use efficient helper for bulk processing
   if (line.size() >= 8) {
-    return IsSpanBlank(line.data(), line.size());
+    return IsSpanBlank(line);
   }
   // Scalar fallback for short lines
   for (char c : line) {
@@ -2276,13 +1994,14 @@ inline bool IsBlankLine(std::string_view line) {
 
 // Remove a backslash that immediately precedes a pipe, matching cmark-gfm's
 // unescape_pipes so that `\|` inside a cell becomes a literal `|`.
-inline void UnescapePipes(std::pmr::string& s) {
+inline void UnescapePipes(std::string& s) {
   size_t r = 0, w = 0;
   while (r < s.size()) {
     if (s[r] == '\\' && r + 1 < s.size() && s[r + 1] == '|') {
       ++r;  // drop the backslash
     }
-    s[w++] = s[r];
+    s.at(w) = s[r];
+    ++w;
     ++r;
   }
   s.resize(w);
@@ -2333,8 +2052,8 @@ inline bool ClassifyDelimiterCell(std::string_view cell, TableAlign& align) {
 // `\|` escapes resolved, cells trimmed). Mirrors cmark-gfm's row_from_string
 // for a line that is exactly one row. Returns an empty vector if the line does
 // not cleanly form a row of one or more cells.
-inline std::pmr::vector<std::pmr::string> SplitTableRow(std::string_view line) {
-  std::pmr::vector<std::pmr::string> cells;
+inline std::vector<std::string> SplitTableRow(std::string_view line) {
+  std::vector<std::string> cells;
   const size_t len = line.size();
   size_t offset = 0;
 
@@ -2382,13 +2101,13 @@ inline std::pmr::vector<std::pmr::string> SplitTableRow(std::string_view line) {
     }
 
     if (cell_matched > 0 || pipe_matched > 0) {
-      std::pmr::string cell(line.substr(cell_start, cell_matched));
+      std::string cell(line.substr(cell_start, cell_matched));
       UnescapePipes(cell);
       // Trim ASCII whitespace (spaces, tabs) like cmark_strbuf_trim.
       size_t a = 0, b = cell.size();
       while (a < b && (cell[a] == ' ' || cell[a] == '\t')) ++a;
       while (b > a && (cell[b - 1] == ' ' || cell[b - 1] == '\t')) --b;
-      cell = std::pmr::string(cell.substr(a, b - a));
+      cell = std::string(cell.substr(a, b - a));
       cells.push_back(std::move(cell));
     }
 
@@ -2610,110 +2329,126 @@ inline size_t FindNextSpecialChar(std::string_view text, size_t start) {
 // =============================================================================
 // LineBuffer - Cache-friendly line storage
 // =============================================================================
-// Instead of vector<string> (many allocations, poor cache locality),
-// stores line offsets into a contiguous buffer. Only copies data when
-// null characters need replacement.
+// Stores line offsets into a contiguous buffer that is a copy of the input
+// (Safe C++ forbids mixing owned storage with a borrowed view).
 
 class LineBuffer {
  public:
   LineBuffer() = default;
 
-  // Empty buffer whose storage comes from `resource`.
-  explicit LineBuffer(std::pmr::memory_resource* resource)
-      : line_offsets_(resource), buffer_(resource) {}
-
   explicit LineBuffer(std::string_view input, bool no_nulls = false) {
     Reset(input, no_nulls);
   }
 
-  // Not copyable. Moves re-point data_ptr_ when it refers to buffer_, whose
-  // characters may live in the object itself (SSO) and so move with it.
+  // Not copyable; movable (all state is owned).
   LineBuffer(const LineBuffer&) = delete;
   LineBuffer& operator=(const LineBuffer&) = delete;
-  LineBuffer(LineBuffer&& other) { *this = std::move(other); }
-  LineBuffer& operator=(LineBuffer&& other) {
-    if (this != &other) {
-      bool owns = other.data_ptr_ != nullptr &&
-                  other.data_ptr_ == other.buffer_.data();
-      line_offsets_ = std::move(other.line_offsets_);
-      buffer_ = std::move(other.buffer_);
-      data_ptr_ = owns ? buffer_.data() : other.data_ptr_;
-      other.data_ptr_ = nullptr;
-    }
-    return *this;
-  }
+  LineBuffer(LineBuffer&&) = default;
+  LineBuffer& operator=(LineBuffer&&) = default;
 
   // Split `input` into lines, replacing any previous contents.
   void Reset(std::string_view input, bool no_nulls = false) {
     line_offsets_.clear();
     buffer_.clear();
-    data_ptr_ = nullptr;
+    input_.clear();
+    using_input_ = false;
     if (input.empty()) [[unlikely]] {
       return;
     }
 
-    // Single pass: split on line terminators, scanning 8 bytes at a time.
-    // A NUL (which must be replaced) sends us to the copying slow path;
-    // `no_nulls` marks content we built ourselves (guaranteed NUL-free, e.g.
-    // nested blockquote/list buffers), for which NULs need no handling.
-    const char* data = input.data();
-    const size_t len = input.size();
-    line_offsets_.reserve(len / 32 + 4);
-    size_t line_start = 0;
-    size_t i = 0;
-    while ((i = FindLineBreakOrNul(data, i, len)) < len) {
-      char c = data[i];
-      if (c == '\0') [[unlikely]] {
-        if (!no_nulls) {
-          BuildReplacingNulls(input);
-          return;
-        }
-        ++i;
-        continue;
-      }
-      line_offsets_.emplace_back(line_start, i - line_start);
-      if (c == '\r' && i + 1 < len && data[i + 1] == '\n') ++i;
-      line_start = ++i;
+    // Single pass: split on line terminators; a NUL sends us to the copying
+    // slow path (`no_nulls` marks content we built ourselves, NUL-free).
+    input_ = input;
+    ScanLines(no_nulls);
+  }
+
+  // Take ownership of `owned` (a move, no copy) and split it into lines; used
+  // for parser-built container content, which is guaranteed NUL-free.
+  void ResetOwned(std::string&& owned, bool no_nulls = true) {
+    line_offsets_.clear();
+    buffer_.clear();
+    input_ = std::move(owned);
+    using_input_ = false;
+    if (input_.empty()) [[unlikely]] {
+      return;
     }
-    // Add final line
-    if (len > line_start || (input.back() == '\n' || input.back() == '\r')) {
-      line_offsets_.emplace_back(line_start, len - line_start);
-    }
-    data_ptr_ = data;
+    ScanLines(no_nulls);
   }
 
   size_t size() const { return line_offsets_.size(); }
   bool empty() const { return line_offsets_.empty(); }
 
   std::string_view operator[](size_t idx) const {
-    const auto& [offset, len] = line_offsets_[idx];
-    return std::string_view(data_ptr_ + offset, len);
+    const LineOffset& lo = line_offsets_[idx];
+    // Workaround for a suspected (unreproducible) Apple clang 21 issue with
+    // input_.substr() from this const member; revisit on a toolchain update.
+    if (using_input_) return std::string_view(input_).substr(lo.offset, lo.length);
+    return std::string_view(buffer_).substr(lo.offset, lo.length);
   }
 
-  // Byte offset (into the underlying data buffer) where line `idx` begins.
+  // Byte offset (into the underlying text) where line `idx` begins.
   size_t OffsetOf(size_t idx) const { return line_offsets_[idx].offset; }
 
  private:
-  // Index of the first '\n', '\r' or NUL in data[i, len), or len. Checks a
-  // word at a time with the classic SWAR "has zero byte" test, falling back
-  // to a byte loop to locate the exact match (endian-independent).
-  static size_t FindLineBreakOrNul(const char* data, size_t i, size_t len) {
-    constexpr uint64_t kOnes = 0x0101010101010101ULL;
-    constexpr uint64_t kHighs = 0x8080808080808080ULL;
-    auto has_zero = [](uint64_t v) { return (v - kOnes) & ~v & kHighs; };
-    for (; i + 8 <= len; i += 8) {
-      uint64_t word;
-      std::memcpy(&word, data + i, sizeof(word));
-      if (has_zero(word) | has_zero(word ^ (kOnes * '\n')) |
-          has_zero(word ^ (kOnes * '\r'))) {
-        break;
+  // Split input_ into line offsets using three monotone cursors ('\n', '\r',
+  // NUL), each a forward-only find (memchr), so the total work is O(n).
+  void ScanLines(bool no_nulls) {
+    const size_t len = input_.size();
+    line_offsets_.reserve(len / 32 + 4);
+    size_t line_start = 0;
+    size_t p_nl = input_.find('\n', 0);
+    size_t p_r = input_.find('\r', 0);
+    size_t p_z = input_.find('\0', 0);
+    bool has_nul = false;
+    while (line_start < len) {
+      // Earliest terminator at or after line_start.
+      size_t nl = (p_nl == std::string_view::npos) ? len : p_nl;
+      size_t brk = nl;
+      char brk_char = '\n';
+      if (p_r != std::string_view::npos && p_r < nl) {
+        brk = p_r;
+        brk_char = '\r';
+      }
+      if (p_z != std::string_view::npos && p_z < brk) [[unlikely]] {
+        if (!no_nulls) {
+          has_nul = true;
+          break;
+        }
+        // no_nulls: skip this NUL, scanning from p_z + 1 so NULs before the
+        // line break are not skipped over.
+        p_z = input_.find('\0', p_z + 1);
+        continue;
+      }
+      line_offsets_.emplace_back(line_start, brk - line_start);
+      // Advance past the terminator (handling \r\n).
+      if (brk_char == '\r' && brk + 1 < len && input_[brk + 1] == '\n') {
+        line_start = brk + 2;
+      } else {
+        line_start = brk + 1;
+      }
+      // Re-advance any cursor that now lags behind line_start.
+      if (p_nl == std::string_view::npos || p_nl < line_start) {
+        p_nl = input_.find('\n', line_start);
+      }
+      if (p_r != std::string_view::npos && p_r < line_start) {
+        p_r = input_.find('\r', line_start);
+      }
+      if (p_z != std::string_view::npos && p_z < line_start) {
+        p_z = input_.find('\0', line_start);
       }
     }
-    for (; i < len; ++i) {
-      char c = data[i];
-      if (c == '\n' || c == '\r' || c == '\0') return i;
+    if (has_nul) {
+      // Safe C++: the loop's borrow of input_ ends at the call, so rebuild
+      // from a copy taken before it.
+      std::string copy = input_;
+      BuildReplacingNulls(copy);
+      return;
     }
-    return len;
+    // Add final line
+    if (len > line_start || (input_.back() == '\n' || input_.back() == '\r')) {
+      line_offsets_.emplace_back(line_start, len - line_start);
+    }
+    using_input_ = true;
   }
 
   // Slow path: copy the input, replacing each NUL with U+FFFD.
@@ -2741,46 +2476,31 @@ class LineBuffer {
         (input.back() == '\n' || input.back() == '\r')) {
       line_offsets_.emplace_back(line_start, buffer_.size() - line_start);
     }
-    data_ptr_ = buffer_.data();
+    using_input_ = false;
   }
 
   struct LineOffset {
-    size_t offset;
-    size_t length;
+    size_t offset = 0;
+    size_t length = 0;
+    LineOffset() = default;
+    LineOffset(size_t o, size_t l) : offset(o), length(l) {}
   };
-  std::pmr::vector<LineOffset> line_offsets_;  // Contiguous array of offsets
-  std::pmr::string buffer_;                    // Only used if nulls present
-  const char* data_ptr_ = nullptr;  // Points to buffer_ or original input
+  std::vector<LineOffset> line_offsets_;  // Contiguous array of offsets
+  std::string input_;                     // Copy of the input text
+  std::string buffer_;  // Only used if nulls present (NULs replaced)
+  bool using_input_ = false;  // Lines view input_ (true) or buffer_ (false)
 };
 
 // Legacy SplitLines for compatibility (used by some functions)
-inline std::pmr::vector<std::pmr::string> SplitLines(std::string_view input) {
+inline std::vector<std::string> SplitLines(std::string_view input) {
   LineBuffer buf(input);
-  std::pmr::vector<std::pmr::string> lines;
+  std::vector<std::string> lines;
   lines.reserve(buf.size());
   for (size_t i = 0; i < buf.size(); ++i) {
     lines.emplace_back(buf[i]);
   }
   return lines;
 }
-
-// Helper for transparent string_view lookup in unordered_map
-struct StringHash {
-  using is_transparent = void;
-  size_t operator()(std::string_view sv) const noexcept {
-    return std::hash<std::string_view>{}(sv);
-  }
-  size_t operator()(const std::pmr::string& s) const noexcept {
-    return std::hash<std::string_view>{}(s);
-  }
-};
-
-struct StringEqual {
-  using is_transparent = void;
-  bool operator()(std::string_view lhs, std::string_view rhs) const noexcept {
-    return lhs == rhs;
-  }
-};
 
 // HTML named entity map (common entities from CommonMark spec)
 // Uses transparent lookup to avoid string_view->string conversion
@@ -2789,12 +2509,16 @@ inline std::string_view LookupHtmlEntity(std::string_view name) {
   // Sorted array + binary search (md4c pattern): avoids unordered_map
   // allocation overhead and provides better cache locality for the small entity
   // table
-  struct EntityEntry {
-    const char* name;
+  struct [[gsl::Pointer]] EntityEntry {
+    std::string_view name;
     std::string_view value;
+    constexpr EntityEntry(std::string_view n, std::string_view v)
+        : name(n), value(v) {}
+    std::string_view Name() const { return name; }
+    std::string_view Value() const { return value; }
   };
 
-  static constexpr EntityEntry kEntities[] = {
+  static constexpr std::array<EntityEntry, 56> kEntities = {{
       {"AElig", "\xC3\x86"},
       {"Auml", "\xC3\x84"},
       {"ClockwiseContourIntegral", "\xE2\x88\xB2"},
@@ -2851,19 +2575,19 @@ inline std::string_view LookupHtmlEntity(std::string_view name) {
       {"uarr", "\xE2\x86\x91"},
       {"uuml", "\xC3\xBC"},
       {"yen", "\xC2\xA5"},
-  };
+  }};
 
   // Binary search over sorted entity array (md4c-style lookup table)
-  size_t lo = 0, hi = sizeof(kEntities) / sizeof(kEntities[0]);
+  size_t lo = 0, hi = kEntities.size();
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2;
-    int cmp_result = name.compare(kEntities[mid].name);
+    int cmp_result = name.compare(kEntities[mid].Name());
     if (cmp_result < 0) {
       hi = mid;
     } else if (cmp_result > 0) {
       lo = mid + 1;
     } else {
-      return kEntities[mid].value;
+      return kEntities[mid].Value();
     }
   }
   return "";
@@ -2871,14 +2595,14 @@ inline std::string_view LookupHtmlEntity(std::string_view name) {
 
 // Decode HTML entities (named, decimal, hex) and backslash escapes
 // C++20: uses std::string_view::find_first_of for efficient character scanning
-inline std::pmr::string DecodeEscapesAndEntities(std::string_view text) {
+inline std::string DecodeEscapesAndEntities(std::string_view text) {
   // Fast path: check if any processing needed using find_first_of
   size_t first_trigger = text.find_first_of("\\&");
   if (first_trigger == std::string_view::npos) {
-    return std::pmr::string(text);  // Zero-copy for common case
+    return std::string(text);  // Zero-copy for common case
   }
 
-  std::pmr::string result;
+  std::string result;
   result.reserve(text.size());
 
   size_t i = 0;
@@ -2890,13 +2614,13 @@ inline std::pmr::string DecodeEscapesAndEntities(std::string_view text) {
       i = next_trigger;
     } else {
       // No more triggers - copy rest and done
-      result.append(text.data() + span_start, text.size() - span_start);
+      result.append(text.substr(span_start));
       break;
     }
 
     // Batch copy the span
     if (i > span_start) {
-      result.append(text.data() + span_start, i - span_start);
+      result.append(text.substr(span_start, i - span_start));
     }
 
     // Backslash escape
@@ -2939,7 +2663,7 @@ inline std::pmr::string DecodeEscapesAndEntities(std::string_view text) {
         size_t digits = num_end - num_start;
         if (digits > 0 && digits <= (is_hex ? 6u : 7u) &&
             num_end < text.size() && text[num_end] == ';') {
-          std::string_view num_sv(text.data() + num_start, digits);
+          std::string_view num_sv{text.substr(num_start, digits)};
           uint32_t code_point;
           if (ParseUint(num_sv, code_point, is_hex ? 16 : 10)) {
             result += CodePointToUtf8(code_point);
@@ -2978,14 +2702,14 @@ inline std::pmr::string DecodeEscapesAndEntities(std::string_view text) {
 
 // Decode backslash escapes only (no entities)
 // C++20: uses std::string_view::find for efficient scanning
-inline std::pmr::string DecodeEscapes(std::string_view text) {
+inline std::string DecodeEscapes(std::string_view text) {
   // Fast path: check if any escapes present using find
   size_t first_backslash = text.find('\\');
   if (first_backslash == std::string_view::npos) {
-    return std::pmr::string(text);  // No escapes, zero-copy
+    return std::string(text);  // No escapes, zero-copy
   }
 
-  std::pmr::string result;
+  std::string result;
   result.reserve(text.size());
 
   size_t i = 0;
@@ -2994,11 +2718,11 @@ inline std::pmr::string DecodeEscapes(std::string_view text) {
     size_t next_backslash = text.find('\\', i);
     if (next_backslash != std::string_view::npos) {
       // Batch copy the span before the backslash
-      result.append(text.data() + i, next_backslash - i);
+      result.append(text.substr(i, next_backslash - i));
       i = next_backslash;
     } else {
       // No more backslashes - copy rest and done
-      result.append(text.data() + i, text.size() - i);
+      result.append(text.substr(i));
       break;
     }
 
@@ -3017,33 +2741,54 @@ inline std::pmr::string DecodeEscapes(std::string_view text) {
   return result;
 }
 
+// An (opening prefix, end condition) pair for an HTML block start tag. A
+// Safe C++ view class (borrows are set by the constructor, read via methods).
+struct [[gsl::Pointer]] HtmlTagPair {
+  std::string_view open;
+  std::string_view close;
+  constexpr HtmlTagPair(std::string_view o, std::string_view c)
+      : open(o), close(c) {}
+  std::string_view Open() const { return open; }
+  std::string_view Close() const { return close; }
+};
+
+// Result of ClassifyHtmlBlock (a view class: std::pair holding a view is not
+// allowed in Safe C++).
+struct [[gsl::Pointer]] HtmlBlockResult {
+  int block_type = 0;
+  std::string_view end_condition;
+  constexpr HtmlBlockResult(int bt, std::string_view ec)
+      : block_type(bt), end_condition(ec) {}
+  int Type() const { return block_type; }
+  std::string_view EndCondition() const { return end_condition; }
+};
+
 // Classify a line as an HTML block start. Returns the block type (1-7) and,
 // for types 1-5, the end condition (a line containing it terminates the block);
 // for types 6-7 the end condition is empty (they end at a blank line). Returns
 // type 0 if the line does not start an HTML block. `trimmed` is the line with
 // leading whitespace removed.
-inline std::pair<int, std::string_view> ClassifyHtmlBlock(
-    std::string_view trimmed) {
+inline HtmlBlockResult ClassifyHtmlBlock(std::string_view trimmed) {
   int block_type = 0;
   std::string_view end_condition;
 
   // Type 1: <script>, <pre>, <style>, <textarea>
-  static constexpr std::array type1_tags = {
-      std::pair(std::string_view("<script"), std::string_view("</script>")),
-      std::pair(std::string_view("<pre"), std::string_view("</pre>")),
-      std::pair(std::string_view("<style"), std::string_view("</style>")),
-      std::pair(std::string_view("<textarea"), std::string_view("</textarea>"))};
-  for (auto [open_prefix, close_cond] : type1_tags) {
-    if (StartsWithInsensitive(trimmed, open_prefix)) {
-      if (trimmed.size() == open_prefix.size()) {
+  static constexpr std::array<HtmlTagPair, 4> type1_tags = {{
+      {"<script", "</script>"},
+      {"<pre", "</pre>"},
+      {"<style", "</style>"},
+      {"<textarea", "</textarea>"}}};
+  for (auto tag : type1_tags) {
+    if (StartsWithInsensitive(trimmed, tag.Open())) {
+      if (trimmed.size() == tag.Open().size()) {
         block_type = 1;
-        end_condition = close_cond;
+        end_condition = tag.Close();
         break;
       }
-      char next = trimmed[open_prefix.size()];
+      char next = trimmed[tag.Open().size()];
       if (next == ' ' || next == '>' || next == '\t' || next == '\n') {
         block_type = 1;
-        end_condition = close_cond;
+        end_condition = tag.Close();
         break;
       }
     }
@@ -3274,7 +3019,7 @@ inline std::pair<int, std::string_view> ClassifyHtmlBlock(
     }
   }
 
-  return {block_type, end_condition};
+  return HtmlBlockResult(block_type, end_condition);
 }
 
 }  // namespace detail
@@ -3292,43 +3037,68 @@ using detail::StringContainsInsensitive;
 // Inline Parser
 // =============================================================================
 
-class InlineParser {
- public:
-  explicit InlineParser(const LinkRefMap* link_refs = nullptr,
-                        std::deque<std::pmr::string>* string_storage = nullptr,
-                        std::pmr::vector<InlineNode>* inline_pool = nullptr)
-      : link_references_(link_refs),
-        string_storage_(string_storage),
-        inline_pool_(inline_pool) {}
+// Owned scratch state of the inline parser, reused across Parse() calls; Safe
+// C++ forbids mixing owned memory with borrows, so InlineParser references it.
+struct InlineState {
+  // Backtick position cache (cmark optimization): per backtick run length, the
+  // earliest position from which a scan found no closer; reset per Parse().
+  static constexpr size_t kMaxBacktickLength = 1000;
+  struct BacktickCache {
+    size_t position = 0;
+    bool scanned = false;
+  };
+  std::vector<BacktickCache> backtick_cache_;
 
-  std::pmr::vector<InlineNodeId> Parse(std::string_view text) {
-    text_ = text;
-    pos_ = 0;
+  // Pending `[` / `![` openers: opener index in the delimiter stack and the
+  // depth of the deepest node emitted after it (maintained incrementally).
+  struct BracketEntry {
+    size_t delimiter_index = 0;
+    uint16_t max_depth = 0;
+  };
+  std::vector<BracketEntry> bracket_scratch_;
+
+  struct DelimiterNode {
+    size_t pos = 0;       // Index in result vector
+    size_t text_pos = 0;  // Position in original text (for extracting raw labels)
+    size_t count = 0;
+    char delimiter = 0;
+    bool can_open = false;
+    bool can_close = false;
+    bool active = false;
+  };
+
+  std::vector<InlineNodeId> result_scratch_;
+  std::vector<InlineNodeId> link_scratch_;
+  std::vector<InlineNodeId> autolink_scratch_;
+  std::vector<InlineNodeId> emphasis_scratch_;
+  // Pool slots of released (unreferenced) nodes, reused before the pool grows.
+  std::vector<InlineNodeId> free_ids_;
+  std::vector<DelimiterNode> delimiter_scratch_;
+  std::vector<DelimiterNode> link_delimiter_scratch_;
+
+  // Nesting depth of each pool node (0 for leaves, 1 + deepest child for
+  // containers), indexed by node ID; enforces kMaxInlineNesting.
+  std::vector<uint16_t> node_depth_;
+};
+
+// The inline parser. A Safe C++ view class borrowing the text, link references,
+// node pool and scratch state; one parser is constructed per text.
+class [[gsl::Pointer]] InlineParser {
+ public:
+  InlineParser(std::string_view text, const LinkRefMap& link_refs,
+               std::vector<InlineNode>& inline_pool, InlineState& state)
+      : text_(text),
+        link_references_(link_refs),
+        inline_pool_(inline_pool),
+        state_(state) {}
+
+  std::vector<InlineNodeId> Parse() {
     // The scan caches below describe the previous text; start afresh.
-    backtick_cache_.clear();
+    state_.backtick_cache_.clear();
     comment_miss_ = cdata_miss_ = pi_miss_ = decl_miss_ =
         std::string_view::npos;
     dquote_miss_ = squote_miss_ = std::string_view::npos;
     return ParseInlines();
-  }
-
-  // Copy `s` into Document-owned storage and return a stable view of it.
-  // Strings are packed into chunks (each one a string_storage entry that is
-  // never appended past its reserved capacity, so it never reallocates and
-  // earlier views stay valid) instead of one string_storage entry apiece.
-  std::string_view StoreString(std::string_view s) {
-    if (!chunk_ || chunk_->capacity() - chunk_->size() < s.size()) {
-      ReserveStorage(s.size() > kMinStorageChunk ? s.size() : kMinStorageChunk);
-    }
-    size_t offset = chunk_->size();
-    chunk_->append(s);
-    return std::string_view(chunk_->data() + offset, s.size());
-  }
-
-  // Start a new storage chunk able to hold at least `n` bytes.
-  void ReserveStorage(size_t n) {
-    string_storage_->emplace_back().reserve(n);
-    chunk_ = &string_storage_->back();
   }
 
   // GFM `autolink` extension. When true, www/url/email autolinks are recognised
@@ -3350,22 +3120,9 @@ class InlineParser {
  private:
   std::string_view text_;
   size_t pos_ = 0;
-  const LinkRefMap* link_references_ = nullptr;
-  std::deque<std::pmr::string>* string_storage_ = nullptr;
-  std::pmr::string* chunk_ = nullptr;  // Current StoreString() chunk
-  static constexpr size_t kMinStorageChunk = 1024;
-  std::pmr::vector<InlineNode>* inline_pool_ = nullptr;
-
-  // Backtick position cache (cmark optimization): remembers, per backtick run
-  // length, the earliest position from which a scan found no closer. A later
-  // opener of the same length cannot find one either, so it fails at once.
-  // Reset for every Parse() call (positions refer to the current text).
-  static constexpr size_t kMaxBacktickLength = 1000;
-  struct BacktickCache {
-    size_t position = 0;
-    bool scanned = false;
-  };
-  std::pmr::vector<BacktickCache> backtick_cache_;
+  const LinkRefMap& link_references_;
+  std::vector<InlineNode>& inline_pool_;
+  InlineState& state_;
 
   // Raw-HTML scan caches: the earliest position from which a search for the
   // terminator of a comment (`-->`), CDATA section (`]]>`), processing
@@ -3379,12 +3136,104 @@ class InlineParser {
   size_t dquote_miss_ = std::string_view::npos;
   size_t squote_miss_ = std::string_view::npos;
 
+  // Text-span state for ParseInlines (was local state mutated by local
+  // lambdas, which Safe C++ refuses; the helpers below are methods).
+  size_t text_start_ = 0;
+  bool in_span_ = false;
+
+  // Record a container node (link, image) just appended to the result in the
+  // innermost pending bracket's content depth.
+  void NoteContainer() {
+    if (state_.bracket_scratch_.empty()) return;
+    uint16_t d = Depth(state_.result_scratch_.back());
+    if (d > state_.bracket_scratch_.back().max_depth) {
+      state_.bracket_scratch_.back().max_depth = d;
+    }
+  }
+
+  void FlushText() {
+    if (in_span_ && text_start_ < pos_) {
+      state_.result_scratch_.push_back(
+          Emit<Text>(std::string(text_.substr(text_start_, pos_ - text_start_))));
+      in_span_ = false;
+    }
+  }
+
+  // Flush text but trim trailing spaces (for soft breaks).
+  void FlushTextTrimmed() {
+    if (in_span_ && text_start_ < pos_) {
+      size_t end = pos_;
+      while (end > text_start_ && text_[end - 1] == ' ') {
+        --end;
+      }
+      if (end > text_start_) {
+        state_.result_scratch_.push_back(
+            Emit<Text>(std::string(text_.substr(text_start_, end - text_start_))));
+      }
+      in_span_ = false;
+    }
+  }
+
+  void StartSpan() {
+    if (!in_span_) {
+      text_start_ = pos_;
+      in_span_ = true;
+    }
+  }
+
+  void LiteralBracket() {
+    state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, 1))));
+    ++pos_;
+  }
+
+  // Pop the innermost bracket; its content now belongs to the next one.
+  void PopBracket(size_t& link_floor) {
+    uint16_t d = state_.bracket_scratch_.back().max_depth;
+    state_.bracket_scratch_.pop_back();
+    if (link_floor > state_.bracket_scratch_.size()) {
+      link_floor = state_.bracket_scratch_.size();
+    }
+    if (!state_.bracket_scratch_.empty() &&
+        d > state_.bracket_scratch_.back().max_depth) {
+      state_.bracket_scratch_.back().max_depth = d;
+    }
+  }
+
   // Find `needle` in the text at or after `from`, using and updating the
-  // negative cache `miss` described above.
-  size_t FindCached(std::string_view needle, size_t from, size_t& miss) const {
+  // negative cache `miss` (selected by kind: Safe C++ refuses the overlap).
+  enum class MissKind : size_t {
+    kComment = 0,
+    kCdata = 1,
+    kPi = 2,
+    kDecl = 3,
+    kDquote = 4,
+    kSquote = 5,
+  };
+  size_t FindCached(std::string_view needle, size_t from,
+                    MissKind kind) {
+    // (Two switches rather than a pointer to the selected cache field:
+    // Safe C++ refuses taking the address of an object.)
+    size_t miss = 0;
+    switch (kind) {
+      case MissKind::kComment: miss = comment_miss_; break;
+      case MissKind::kCdata: miss = cdata_miss_; break;
+      case MissKind::kPi: miss = pi_miss_; break;
+      case MissKind::kDecl: miss = decl_miss_; break;
+      case MissKind::kDquote: miss = dquote_miss_; break;
+      case MissKind::kSquote: miss = squote_miss_; break;
+    }
     if (from >= miss) return std::string_view::npos;
     size_t found = text_.find(needle, from);
-    if (found == std::string_view::npos) miss = from;
+    if (found == std::string_view::npos) {
+      switch (kind) {
+        case MissKind::kComment: comment_miss_ = from; break;
+        case MissKind::kCdata: cdata_miss_ = from; break;
+        case MissKind::kPi: pi_miss_ = from; break;
+        case MissKind::kDecl: decl_miss_ = from; break;
+        case MissKind::kDquote: dquote_miss_ = from; break;
+        case MissKind::kSquote: squote_miss_ = from; break;
+      }
+    }
     return found;
   }
 
@@ -3393,39 +3242,44 @@ class InlineParser {
   // Maximum nesting of unescaped parentheses in a link destination.
   static constexpr int kMaxLinkDestinationParens = 32;
 
-  // Nesting depth of each pool node (0 for leaves, 1 + the deepest child for
-  // containers), indexed by node ID; used to enforce kMaxInlineNesting. IDs
-  // past the end have depth 0.
-  std::pmr::vector<uint16_t> node_depth_;
-
   uint16_t Depth(InlineNodeId id) const {
-    return id < node_depth_.size() ? node_depth_[id] : 0;
+    return id < state_.node_depth_.size() ? state_.node_depth_[id] : 0;
   }
 
   void SetDepth(InlineNodeId id, uint16_t depth) {
-    if (id < node_depth_.size()) {
-      node_depth_[id] = depth;
+    if (id < state_.node_depth_.size()) {
+      state_.node_depth_[id] = depth;
     } else if (depth != 0) {
-      node_depth_.resize(static_cast<size_t>(id) + 1, 0);
-      node_depth_[id] = depth;
+      state_.node_depth_.resize(static_cast<size_t>(id) + 1, 0);
+      state_.node_depth_[id] = depth;
     }
   }
 
-  // Deepest node among ids[begin, end).
-  uint16_t MaxDepth(const std::pmr::vector<InlineNodeId>& ids, size_t begin,
-                    size_t end) const {
+  // Deepest node among ids[begin, end). Static: a const member call would
+  // overlap `this` with the depth-vector argument (Safe C++ refuses that).
+  static uint16_t MaxDepthOf(const std::vector<InlineNodeId>& ids,
+                             const std::vector<uint16_t>& node_depth,
+                             size_t begin, size_t end) {
     uint16_t depth = 0;
     for (size_t i = begin; i < end; ++i) {
-      uint16_t d = Depth(ids[i]);
+      InlineNodeId id = ids[i];
+      uint16_t d = id < node_depth.size() ? node_depth[id] : 0;
       if (d > depth) depth = d;
     }
     return depth;
   }
 
+  // Deepest node among ids[begin, end).
+  uint16_t MaxDepth(const std::vector<InlineNodeId>& ids, size_t begin,
+                    size_t end) const {
+    return MaxDepthOf(ids, state_.node_depth_, begin, end);
+  }
+
   // Depth of a container node holding `children`.
   uint16_t ContainerDepth(
-      const std::pmr::vector<InlineNodeId>& children) const {
-    return static_cast<uint16_t>(MaxDepth(children, 0, children.size()) + 1);
+      const std::vector<InlineNodeId>& children) const {
+    return static_cast<uint16_t>(
+        MaxDepthOf(children, state_.node_depth_, 0, children.size()) + 1);
   }
 
   uint16_t NodeDepth(const InlineNode& node) const {
@@ -3444,13 +3298,13 @@ class InlineParser {
   InlineNodeId AddToPool(InlineNode node) {
     uint16_t depth = NodeDepth(node);
     InlineNodeId id;
-    if (!free_ids_.empty()) {
-      id = free_ids_.back();
-      free_ids_.pop_back();
+    if (!state_.free_ids_.empty()) {
+      id = state_.free_ids_.back();
+      state_.free_ids_.pop_back();
       Node(id) = std::move(node);
     } else {
-      id = static_cast<InlineNodeId>(inline_pool_->size());
-      inline_pool_->push_back(std::move(node));
+      id = static_cast<InlineNodeId>(inline_pool_.size());
+      inline_pool_.push_back(std::move(node));
     }
     SetDepth(id, depth);
     return id;
@@ -3458,85 +3312,73 @@ class InlineParser {
 
   // Access a pool node by ID. The reference is invalidated by the next pool
   // insertion.
-  InlineNode& Node(InlineNodeId id) { return (*inline_pool_)[id]; }
+  InlineNode& Node(InlineNodeId id) { return inline_pool_[id]; }
 
-  // Construct a node directly in the pool and append its ID to `ids`. Nodes
-  // are created in the pool up front and the parser then works on 4-byte IDs,
-  // so wrapping content in emphasis/links never moves the (large) nodes.
+  // Construct a node in the pool and return its ID; the parser works on 4-byte
+  // IDs, so wrapping content never moves the nodes (callers append the ID).
   template <typename T, typename... Args>
-  void Emit(std::pmr::vector<InlineNodeId>& ids, Args&&... args) {
+  InlineNodeId Emit(Args&&... args) {
     InlineNodeId id;
-    if (!free_ids_.empty()) {
-      id = free_ids_.back();
-      free_ids_.pop_back();
+    if (!state_.free_ids_.empty()) {
+      id = state_.free_ids_.back();
+      state_.free_ids_.pop_back();
       Node(id).template emplace<T>(std::forward<Args>(args)...);
     } else {
-      id = static_cast<InlineNodeId>(inline_pool_->size());
-      inline_pool_->emplace_back(std::in_place_type<T>,
+      id = static_cast<InlineNodeId>(inline_pool_.size());
+      inline_pool_.emplace_back(std::in_place_type<T>,
                                  std::forward<Args>(args)...);
     }
-    ids.push_back(id);
     if constexpr (requires(T& t) { t.children; }) {
-      SetDepth(id, ContainerDepth(std::get<T>(Node(id)).children));
+      // (The borrow of the pool node ends when MaxDepthOf returns - its result
+      // is a value - so no borrow is live across the resizing SetDepth call.)
+      const std::vector<InlineNodeId>& children =
+          std::get<T>(Node(id)).children;
+      uint16_t d = static_cast<uint16_t>(
+          MaxDepthOf(children, state_.node_depth_, 0, children.size()) + 1);
+      SetDepth(id, d);
     } else {
       SetDepth(id, 0);
     }
+    return id;
   }
 
-  // Mark a node that is no longer referenced (e.g. the verbatim content of a
-  // math span, a consumed delimiter) and, recursively, its children as free
-  // so Emit()/AddToPool() reuse their slots instead of growing the pool.
-  void Release(InlineNodeId id) {
+  // Mark a node and, recursively, its children as free so Emit()/AddToPool()
+  // reuse their slots. (Children first: Safe C++ forbids calls that may change
+  // memory a live borrow points into.)
+  void ReleaseChildren(InlineNodeId id) {
     InlineNode& node = Node(id);
-    std::visit(
-        [this](auto& n) {
-          if constexpr (requires { n.children; }) {
-            for (InlineNodeId child : n.children) Release(child);
-          }
-        },
-        node);
+    if (std::holds_alternative<Emphasis>(node)) {
+      std::vector<InlineNodeId> children =
+          std::get<Emphasis>(node).children;
+      for (InlineNodeId child : children) Release(child);
+    } else if (std::holds_alternative<Strong>(node)) {
+      std::vector<InlineNodeId> children = std::get<Strong>(node).children;
+      for (InlineNodeId child : children) Release(child);
+    } else if (std::holds_alternative<Strikethrough>(node)) {
+      std::vector<InlineNodeId> children =
+          std::get<Strikethrough>(node).children;
+      for (InlineNodeId child : children) Release(child);
+    } else if (std::holds_alternative<Link>(node)) {
+      std::vector<InlineNodeId> children = std::get<Link>(node).children;
+      for (InlineNodeId child : children) Release(child);
+    }
+  }
+
+  void Release(InlineNodeId id) {
+    ReleaseChildren(id);
+    InlineNode& node = Node(id);
     node = Text();
-    free_ids_.push_back(id);
+    state_.free_ids_.push_back(id);
   }
 
   // Copy ids[begin, end) into a new child list.
-  static std::pmr::vector<InlineNodeId> Slice(
-      const std::pmr::vector<InlineNodeId>& ids, size_t begin, size_t end) {
-    return std::pmr::vector<InlineNodeId>(ids.begin() + begin,
-                                          ids.begin() + end);
+  static std::vector<InlineNodeId> Slice(
+      const std::vector<InlineNodeId>& ids, size_t begin, size_t end) {
+    std::vector<InlineNodeId> out;
+    out.reserve(end - begin);
+    for (size_t i = begin; i < end; ++i) out.push_back(ids[i]);
+    return out;
   }
-
-  // Scratch buffers reused across Parse() calls so each inline container does
-  // not pay for fresh allocations. ParseInlines() does not recurse, and link
-  // content is fully consumed before the next link can form, so one buffer of
-  // each kind suffices.
-  std::pmr::vector<InlineNodeId> result_scratch_;
-  std::pmr::vector<InlineNodeId> link_scratch_;
-  std::pmr::vector<InlineNodeId> autolink_scratch_;
-  std::pmr::vector<InlineNodeId> emphasis_scratch_;
-  // Pending `[` / `![` openers: the index of the opener in the delimiter
-  // stack and the depth of the deepest node emitted after it (maintained
-  // incrementally, so the nesting check does not rescan the result).
-  struct BracketEntry {
-    size_t delimiter_index;
-    uint16_t max_depth;
-  };
-  std::pmr::vector<BracketEntry> bracket_scratch_;
-  // Pool slots of released (unreferenced) nodes, reused before the pool grows.
-  std::pmr::vector<InlineNodeId> free_ids_;
-  std::pmr::string label_scratch_;
-
-  struct DelimiterNode {
-    size_t pos;       // Index in result vector
-    size_t text_pos;  // Position in original text (for extracting raw labels)
-    size_t count;
-    char delimiter;
-    bool can_open;
-    bool can_close;
-    bool active;
-  };
-  std::pmr::vector<DelimiterNode> delimiter_scratch_;
-  std::pmr::vector<DelimiterNode> link_delimiter_scratch_;
 
   // `latexmath` extension: a `$` run can be a math span opener only when it is
   // not preceded by an alphanumeric character (i.e. it is at the start of the
@@ -3562,60 +3404,20 @@ class InlineParser {
            detail::IsUnicodePunctuation(after_cp);
   }
 
-  std::pmr::vector<InlineNodeId> ParseInlines() {
-    // Use vector for cache locality - for typical document sizes the O(n)
-    // shift cost is negligible compared to list's pointer-chasing overhead.
-    std::pmr::vector<InlineNodeId>& result = result_scratch_;
-    result.clear();
+  std::vector<InlineNodeId> ParseInlines() {
+    // Use vector for cache locality. (No local reference aliases to the state
+    // scratch vectors: Safe C++ treats that as an overlap; use state_ directly.)
+    state_.result_scratch_.clear();
+    state_.delimiter_scratch_.clear();
 
-    std::pmr::vector<DelimiterNode>& delimiter_stack = delimiter_scratch_;
-    delimiter_stack.clear();
-
-    // Pending bracket openers (indices into delimiter_stack). The `[` openers
-    // among the first `link_floor` of them were deactivated by a link formed
-    // after them (links cannot contain links); `![` openers stay active.
-    std::pmr::vector<BracketEntry>& brackets = bracket_scratch_;
-    brackets.clear();
+    // Pending bracket openers (indices into delimiter_scratch_); `[` openers
+    // among the first `link_floor` were deactivated by a later link.
+    state_.bracket_scratch_.clear();
     size_t link_floor = 0;
-    // Record a container node (link, image) just appended to `result` in the
-    // innermost pending bracket's content depth.
-    auto note_container = [&]() {
-      if (brackets.empty()) return;
-      uint16_t d = Depth(result.back());
-      if (d > brackets.back().max_depth) brackets.back().max_depth = d;
-    };
-
-    // Track spans instead of accumulating text
-    size_t text_start = 0;
-    bool in_span = false;
-
-    auto flush_text = [&]() {
-      if (in_span && text_start < pos_) {
-        Emit<Text>(result, text_.substr(text_start, pos_ - text_start));
-        in_span = false;
-      }
-    };
-
-    auto flush_text_trimmed = [&]() {
-      // Flush text but trim trailing spaces (for soft breaks)
-      if (in_span && text_start < pos_) {
-        size_t end = pos_;
-        while (end > text_start && text_[end - 1] == ' ') {
-          --end;
-        }
-        if (end > text_start) {
-          Emit<Text>(result, text_.substr(text_start, end - text_start));
-        }
-        in_span = false;
-      }
-    };
-
-    auto start_span = [&]() {
-      if (!in_span) {
-        text_start = pos_;
-        in_span = true;
-      }
-    };
+    // Track spans instead of accumulating text (span state lives in members;
+    // Safe C++ refuses the local lambdas that mutated these locals).
+    text_start_ = 0;
+    in_span_ = false;
 
     while (pos_ < text_.size()) {
       char c = text_[pos_];
@@ -3624,13 +3426,13 @@ class InlineParser {
       [[likely]] if (c == '\\' && pos_ + 1 < text_.size()) {
         char next = text_[pos_ + 1];
         if (detail::IsAsciiPunctuation(next)) {
-          flush_text();
-          Emit<Text>(result, text_.substr(pos_ + 1, 1));
+          FlushText();
+          state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_ + 1, 1))));
           pos_ += 2;
           continue;
         } else if (next == '\n') {
-          flush_text();
-          Emit<HardBreak>(result);
+          FlushText();
+          state_.result_scratch_.push_back(Emit<HardBreak>());
           pos_ += 2;
           continue;
         }
@@ -3638,23 +3440,23 @@ class InlineParser {
 
       // HTML entity or numeric character reference
       [[likely]] if (c == '&' && pos_ + 1 < text_.size()) {
-        flush_text();
+        FlushText();
         auto entity_result = TryParseEntity();
         if (entity_result) {
-          Emit<Text>(result, StoreString(*entity_result));
+          state_.result_scratch_.push_back(Emit<Text>(std::move(*entity_result)));
           continue;
         }
-        start_span();
+        StartSpan();
       }
 
       // Code span
       if (c == '`') {
         // Flush text BEFORE trying to parse, since TryParseCodeSpan advances
         // pos_
-        flush_text();
+        FlushText();
         auto code_span = TryParseCodeSpan();
         if (code_span) {
-          Emit<Code>(result, std::move(code_span->content));
+          state_.result_scratch_.push_back(Emit<Code>(std::move(code_span->content)));
           continue;
         }
         // Code span didn't match - include backticks in current text span
@@ -3664,7 +3466,7 @@ class InlineParser {
           ++backtick_count;
         }
         // Start new span that includes the backticks
-        start_span();
+        StartSpan();
         pos_ += backtick_count;
         continue;
       }
@@ -3672,22 +3474,25 @@ class InlineParser {
       // Check for autolink
       if (c == '<') {
         // Flush text BEFORE trying to parse, since Try* functions advance pos_
-        flush_text();
+        FlushText();
         auto autolink = TryParseAutolink();
         if (autolink) {
-          Emit<Link>(result, std::move(*autolink));
-          note_container();
+          state_.result_scratch_.push_back(Emit<Link>(std::move(*autolink)));
+          NoteContainer();
           continue;
         }
 
         // Check for HTML tag
         auto html = TryParseHtmlInline();
         if (html) {
-          Emit<HtmlInline>(result, html->content);
+          // (Build the owning node first: Safe C++ refuses passing the view
+          // itself through Emit's forwarding reference.)
+          HtmlInline node(*html);
+          state_.result_scratch_.push_back(AddToPool(std::move(node)));
           continue;
         }
         // Neither autolink nor HTML - treat '<' as regular text
-        start_span();
+        StartSpan();
       }
 
       // Check for emphasis markers
@@ -3717,13 +3522,13 @@ class InlineParser {
                 detail::IsAsciiPunctuation(text_[run_start + run_length])));
         }
 
-        flush_text();
+        FlushText();
 
         // Add the delimiter characters as text - view into input
-        Emit<Text>(result, text_.substr(pos_, run_length));
+        state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, run_length))));
 
         // Add delimiter to stack
-        delimiter_stack.emplace_back(result.size() - 1, pos_, run_length, c,
+        state_.delimiter_scratch_.emplace_back(state_.result_scratch_.size() - 1, pos_, run_length, c,
                                      can_open, can_close, true);
 
         pos_ += run_length;
@@ -3745,16 +3550,16 @@ class InlineParser {
           ++run_length;
         }
 
-        flush_text();
+        FlushText();
 
         // Add the tilde run as text - view into input
-        Emit<Text>(result, text_.substr(pos_, run_length));
+        state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, run_length))));
 
         if (run_length <= 2) {
           bool left_flanking = IsLeftFlanking(run_start, run_length);
           bool right_flanking = IsRightFlanking(run_start, run_length);
           if (left_flanking || right_flanking) {
-            delimiter_stack.emplace_back(result.size() - 1, pos_, run_length,
+            state_.delimiter_scratch_.emplace_back(state_.result_scratch_.size() - 1, pos_, run_length,
                                          '~', left_flanking, right_flanking,
                                          true);
           }
@@ -3777,16 +3582,16 @@ class InlineParser {
           ++run_length;
         }
 
-        flush_text();
+        FlushText();
 
         // Add the dollar run as text - view into input
-        Emit<Text>(result, text_.substr(pos_, run_length));
+        state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, run_length))));
 
         if (run_length <= 2) {
           bool can_open = MathCanOpen(run_start);
           bool can_close = MathCanClose(run_start, run_length);
           if (can_open || can_close) {
-            delimiter_stack.emplace_back(result.size() - 1, pos_, run_length,
+            state_.delimiter_scratch_.emplace_back(state_.result_scratch_.size() - 1, pos_, run_length,
                                          '$', can_open, can_close, true);
           }
         }
@@ -3799,14 +3604,14 @@ class InlineParser {
       if (c == '[' ||
           (c == '!' && pos_ + 1 < text_.size() && text_[pos_ + 1] == '[')) {
         bool is_image = (c == '!');
-        flush_text();
+        FlushText();
 
         size_t bracket_text_pos = pos_;  // Position in original text
         size_t len = is_image ? 2 : 1;
-        Emit<Text>(result, text_.substr(pos_, len));  // "![" or "["
-        delimiter_stack.emplace_back(result.size() - 1, bracket_text_pos, 1,
+        state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, len))));  // "![" or "["
+        state_.delimiter_scratch_.emplace_back(state_.result_scratch_.size() - 1, bracket_text_pos, 1,
                                      is_image ? '!' : '[', true, false, true);
-        brackets.push_back({delimiter_stack.size() - 1, 0});
+        state_.bracket_scratch_.push_back({state_.delimiter_scratch_.size() - 1, 0});
         pos_ += len;
         continue;
       }
@@ -3815,40 +3620,26 @@ class InlineParser {
       // opener is considered: when it is inactive or no link can be formed,
       // it is dropped and the ']' is literal text.
       if (c == ']') {
-        flush_text();
+        FlushText();
 
-        auto literal_bracket = [&]() {
-          Emit<Text>(result, text_.substr(pos_, 1));  // "]"
-          ++pos_;
-        };
-        // Pop the innermost bracket; its content now belongs to the next one.
-        auto pop_bracket = [&]() {
-          uint16_t d = brackets.back().max_depth;
-          brackets.pop_back();
-          if (link_floor > brackets.size()) link_floor = brackets.size();
-          if (!brackets.empty() && d > brackets.back().max_depth) {
-            brackets.back().max_depth = d;
-          }
-        };
 
-        if (brackets.empty()) {
-          literal_bracket();
+        if (state_.bracket_scratch_.empty()) {
+          LiteralBracket();
           continue;
         }
-        auto opener =
-            delimiter_stack.begin() +
-            static_cast<std::ptrdiff_t>(brackets.back().delimiter_index);
-        bool is_image = (opener->delimiter == '!');
+        size_t opener_idx0 = state_.bracket_scratch_.back().delimiter_index;
+        bool is_image = (state_.delimiter_scratch_[opener_idx0].delimiter == '!');
         bool active =
-            opener->active && (is_image || brackets.size() > link_floor);
+            state_.delimiter_scratch_[opener_idx0].active &&
+            (is_image || state_.bracket_scratch_.size() > link_floor);
         // Bound the nesting of links and images (an image's alt text also
         // embeds the alt text of the images nested in it).
-        if (brackets.back().max_depth >= detail::kMaxInlineNesting) {
+        if (state_.bracket_scratch_.back().max_depth >= detail::kMaxInlineNesting) {
           active = false;
         }
         if (!active) {
-          pop_bracket();
-          literal_bracket();
+          PopBracket(link_floor);
+          LiteralBracket();
           continue;
         }
 
@@ -3870,75 +3661,92 @@ class InlineParser {
                !is_collapsed_ref);
           if (!had_full_ref_attempt) {
             if (!is_collapsed_ref) pos_ = saved_pos + 1;
-            // Use the raw text (escapes preserved) as the label.
-            size_t label_start = opener->text_pos + (is_image ? 2 : 1);
+            // Use the raw text (escapes preserved) as the label. (A copy of just
+            // the label: Safe C++ refuses a view live across LookupReference.)
+            size_t label_start = state_.delimiter_scratch_[opener_idx0].text_pos + (is_image ? 2 : 1);
             size_t label_len = saved_pos - label_start;
             if (label_len <= kMaxLinkLabelLength) {
-              target = LookupReference(text_.substr(label_start, label_len));
+              std::string label(text_.substr(label_start, label_len));
+              std::string scratch;
+              target = LookupReference(label, scratch);
             }
           }
         }
         if (!target) {
           pos_ = saved_pos;
-          pop_bracket();
-          literal_bracket();
+          PopBracket(link_floor);
+          LiteralBracket();
           continue;
         }
 
         // Build the link/image from the nodes after the opener.
-        size_t opener_idx = opener->pos;
-        size_t original_result_size = result.size();
-        std::pmr::vector<InlineNodeId>& link_content = link_scratch_;
-        link_content.assign(
-            result.begin() + static_cast<std::ptrdiff_t>(opener_idx) + 1,
-            result.end());
-        result.resize(opener_idx + 1);
+        size_t opener_idx = state_.delimiter_scratch_[opener_idx0].pos;
+        size_t original_result_size = state_.result_scratch_.size();
+        state_.link_scratch_.clear();
+        for (size_t i = opener_idx + 1; i < state_.result_scratch_.size(); ++i) {
+          state_.link_scratch_.push_back(state_.result_scratch_[i]);
+        }
+        state_.result_scratch_.resize(opener_idx + 1);
 
         // Resolve emphasis among the delimiters inside the link content.
         size_t content_offset = opener_idx + 1;
-        std::pmr::vector<DelimiterNode>& link_delimiters =
-            link_delimiter_scratch_;
-        link_delimiters.clear();
-        for (auto it = opener + 1; it != delimiter_stack.end(); ++it) {
-          if (it->pos > opener_idx && it->pos < original_result_size) {
-            DelimiterNode d = *it;
-            d.pos -= content_offset;  // Adjust to link_content indices
-            link_delimiters.emplace_back(d);
+        state_.link_delimiter_scratch_.clear();
+        for (size_t di = opener_idx0 + 1;
+             di < state_.delimiter_scratch_.size(); ++di) {
+          const InlineState::DelimiterNode& d0 = state_.delimiter_scratch_[di];
+          if (d0.pos > opener_idx && d0.pos < original_result_size) {
+            InlineState::DelimiterNode d = d0;
+            d.pos -= content_offset;  // Adjust to link_scratch_ indices
+            state_.link_delimiter_scratch_.emplace_back(d);
           }
         }
-        ProcessEmphasis(link_content, link_delimiters);
+        {
+          // (Moved out for the call and back: the arguments must not overlap
+          // the state ProcessEmphasis changes; moving is O(1).)
+          std::vector<InlineNodeId> link_nodes =
+              std::move(state_.link_scratch_);
+          std::vector<InlineState::DelimiterNode> link_delims =
+              std::move(state_.link_delimiter_scratch_);
+          ProcessEmphasis(link_nodes, link_delims);
+          state_.link_scratch_ = std::move(link_nodes);
+        }
 
         // Remove the opener text node.
-        Release(result[opener_idx]);
-        result.resize(opener_idx);
+        Release(state_.result_scratch_[opener_idx]);
+        state_.result_scratch_.resize(opener_idx);
 
         if (is_image) {
           Image img;
           img.destination = std::move(target->first);
           img.title = std::move(target->second);
-          AppendAltText(link_content, img.alt_text);
-          uint16_t depth = ContainerDepth(link_content);
-          for (InlineNodeId id : link_content) Release(id);
-          Emit<Image>(result, std::move(img));
-          SetDepth(result.back(), depth);
+          // (The content nodes are moved out of the scratch vector for the
+          // alt-text extraction and the releases, then discarded.)
+          std::vector<InlineNodeId> link_nodes =
+              std::move(state_.link_scratch_);
+          AppendAltText(link_nodes, img.alt_text);
+          uint16_t depth = ContainerDepth(link_nodes);
+          for (InlineNodeId id : link_nodes) Release(id);
+          state_.result_scratch_.push_back(Emit<Image>(std::move(img)));
+          SetDepth(state_.result_scratch_.back(), depth);
         } else {
           Link link;
           link.destination = std::move(target->first);
           link.title = std::move(target->second);
-          link.children = Slice(link_content, 0, link_content.size());
-          Emit<Link>(result, std::move(link));
+          link.children =
+              Slice(state_.link_scratch_, 0, state_.link_scratch_.size());
+          state_.result_scratch_.push_back(Emit<Link>(std::move(link)));
         }
 
         // The delimiters inside the link were consumed with its content.
-        delimiter_stack.erase(opener, delimiter_stack.end());
-        brackets.pop_back();
+        state_.delimiter_scratch_.resize(opener_idx0);
+        state_.bracket_scratch_.pop_back();
         if (!is_image) {
           // No links inside links: deactivate every earlier `[` opener.
-          link_floor = brackets.size();
-        } else if (link_floor > brackets.size()) {
-          link_floor = brackets.size();
+          link_floor = state_.bracket_scratch_.size();
+        } else if (link_floor > state_.bracket_scratch_.size()) {
+          link_floor = state_.bracket_scratch_.size();
         }
-        note_container();
+        NoteContainer();
         continue;
       }
 
@@ -3951,11 +3759,11 @@ class InlineParser {
         while (space_count < pos_ && text_[pos_ - 1 - space_count] == ' ') {
           ++space_count;
         }
-        flush_text_trimmed();
+        FlushTextTrimmed();
         if (space_count >= 2) {
-          Emit<HardBreak>(result);
+          state_.result_scratch_.push_back(Emit<HardBreak>());
         } else {
-          Emit<SoftBreak>(result);
+          state_.result_scratch_.push_back(Emit<SoftBreak>());
         }
         ++pos_;
         continue;
@@ -3966,23 +3774,31 @@ class InlineParser {
       // branching
       {
         size_t next_special = detail::FindNextSpecialChar(text_, pos_ + 1);
-        start_span();
+        StartSpan();
         pos_ = next_special;
       }
     }
 
-    flush_text();
+    FlushText();
 
     // Process emphasis
-    ProcessEmphasis(result, delimiter_stack);
+    {
+      // (Move the scratch vectors out for the call and back afterwards: the
+      // arguments must not overlap the state ProcessEmphasis changes.)
+      std::vector<InlineNodeId> result_nodes = std::move(state_.result_scratch_);
+      std::vector<InlineState::DelimiterNode> delims =
+          std::move(state_.delimiter_scratch_);
+      ProcessEmphasis(result_nodes, delims);
+      state_.result_scratch_ = std::move(result_nodes);
+    }
 
     // GFM `autolink` extension: split text nodes that contain www/url/email
     // autolinks into Text/Link sequences.
     if (enable_autolink) {
-      PostprocessAutolinks(result);
+      PostprocessAutolinks();
     }
 
-    return Slice(result, 0, result.size());
+    return Slice(state_.result_scratch_, 0, state_.result_scratch_.size());
   }
 
   // Find the start position of the UTF-8 character before the given position
@@ -4053,10 +3869,10 @@ class InlineParser {
 
     // Backtick position cache (cmark optimization): avoid rescanning for
     // closing backticks of a length we've already checked without success
-    if (backtick_count <= kMaxBacktickLength &&
-        backtick_cache_.size() > backtick_count &&
-        backtick_cache_[backtick_count].scanned) {
-      size_t cached_pos = backtick_cache_[backtick_count].position;
+    if (backtick_count <= InlineState::kMaxBacktickLength &&
+        state_.backtick_cache_.size() > backtick_count &&
+        state_.backtick_cache_[backtick_count].scanned) {
+      size_t cached_pos = state_.backtick_cache_[backtick_count].position;
       if (cached_pos <= pos_) {
         // A scan from an earlier position found no closer of this length
         pos_ = start;
@@ -4076,7 +3892,7 @@ class InlineParser {
         }
         if (close_count == backtick_count) {
           // Found matching closer
-          std::pmr::string content(
+          std::string content(
               text_.substr(content_start, search_pos - content_start));
 
           // Normalize: replace newlines with spaces
@@ -4101,12 +3917,12 @@ class InlineParser {
     }
 
     // Cache the failed scan result for this backtick length
-    if (backtick_count <= kMaxBacktickLength) {
-      if (backtick_cache_.size() <= backtick_count) {
-        backtick_cache_.resize(backtick_count + 1);
+    if (backtick_count <= InlineState::kMaxBacktickLength) {
+      if (state_.backtick_cache_.size() <= backtick_count) {
+        state_.backtick_cache_.resize(backtick_count + 1);
       }
-      backtick_cache_[backtick_count].position = pos_;
-      backtick_cache_[backtick_count].scanned = true;
+      state_.backtick_cache_[backtick_count].position = pos_;
+      state_.backtick_cache_[backtick_count].scanned = true;
     }
 
     pos_ = start;
@@ -4237,7 +4053,7 @@ class InlineParser {
         if (valid_domain && d == content.size()) {
           pos_ = end + 1;
           Link link;
-          link.destination = "mailto:" + std::pmr::string(content);
+          link.destination = "mailto:" + std::string(content);
           link.children.push_back(AddToPool(Text(content)));
           return link;
         }
@@ -4247,7 +4063,7 @@ class InlineParser {
     return {};
   }
 
-  Result<std::pmr::string> TryParseEntity() {
+  Result<std::string> TryParseEntity() {
     if (pos_ >= text_.size() || text_[pos_] != '&') [[unlikely]]
       return {};
 
@@ -4282,7 +4098,7 @@ class InlineParser {
       size_t digits = num_end - num_start;
       if (digits > 0 && digits <= (is_hex ? 6u : 7u) &&
           num_end < text_.size() && text_[num_end] == ';') {
-        std::string_view num_sv(text_.data() + num_start, digits);
+        std::string_view num_sv{text_.substr(num_start, digits)};
         uint32_t code_point;
         if (ParseUint(num_sv, code_point, is_hex ? 16 : 10)) {
           pos_ = num_end + 1;
@@ -4303,7 +4119,7 @@ class InlineParser {
             detail::LookupHtmlEntity(text_.substr(start, name_end - start));
         if (!entity.empty()) {
           pos_ = name_end + 1;
-          return std::pmr::string(entity);
+          return std::string(entity);
         }
       }
     }
@@ -4311,7 +4127,9 @@ class InlineParser {
     return {};
   }
 
-  Result<HtmlInline> TryParseHtmlInline() {
+  // Returns a view into the text being parsed (the caller copies it into the
+  // pool node immediately); an owning HtmlInline would copy the tag text twice.
+  Result<std::string_view> TryParseHtmlInline() {
     if (pos_ >= text_.size() || text_[pos_] != '<') [[unlikely]]
       return {};
 
@@ -4337,44 +4155,44 @@ class InlineParser {
           if (next == '>') {
             // <!--> is a valid immediately-closed comment
             pos_ = pos_ + 5;
-            return HtmlInline(text_.substr(start, pos_ - start));
+            return std::string_view(text_).substr(start, pos_ - start);
           }
           if (next == '-' && pos_ + 5 < text_.size() &&
               text_[pos_ + 5] == '>') {
             // <!---> is a valid immediately-closed comment
             pos_ = pos_ + 6;
-            return HtmlInline(text_.substr(start, pos_ - start));
+            return std::string_view(text_).substr(start, pos_ - start);
           }
           // Normal comment: find -->
-          end = FindCached("-->", pos_ + 4, comment_miss_);
+          end = FindCached("-->", pos_ + 4, MissKind::kComment);
           if (end != std::string_view::npos) {
             pos_ = end + 3;
-            return HtmlInline(text_.substr(start, pos_ - start));
+            return std::string_view(text_).substr(start, pos_ - start);
           }
         } else if (pos_ + 4 == text_.size()) {
           // Just "<!--" at end - not a valid comment, leave as text
         }
       }
       if (text_.substr(pos_).starts_with("<![CDATA[")) {
-        end = FindCached("]]>", pos_ + 9, cdata_miss_);
+        end = FindCached("]]>", pos_ + 9, MissKind::kCdata);
         if (end != std::string_view::npos) {
           pos_ = end + 3;
-          return HtmlInline(text_.substr(start, pos_ - start));
+          return std::string_view(text_).substr(start, pos_ - start);
         }
       }
       if (text_.substr(pos_).starts_with("<?")) {
-        end = FindCached("?>", pos_ + 2, pi_miss_);
+        end = FindCached("?>", pos_ + 2, MissKind::kPi);
         if (end != std::string_view::npos) {
           pos_ = end + 2;
-          return HtmlInline(text_.substr(start, pos_ - start));
+          return std::string_view(text_).substr(start, pos_ - start);
         }
       }
       if (text_.substr(pos_).starts_with("<!") && end + 1 < text_.size() &&
           std::isupper(static_cast<unsigned char>(text_[end + 1]))) {
-        end = FindCached(">", pos_ + 2, decl_miss_);
+        end = FindCached(">", pos_ + 2, MissKind::kDecl);
         if (end != std::string_view::npos) {
           pos_ = end + 1;
-          return HtmlInline(text_.substr(start, pos_ - start));
+          return std::string_view(text_).substr(start, pos_ - start);
         }
       }
       return {};
@@ -4395,7 +4213,7 @@ class InlineParser {
       char c = text_[end];
       if (c == '>') {
         pos_ = end + 1;
-        return HtmlInline(text_.substr(start, pos_ - start));
+        return std::string_view(text_).substr(start, pos_ - start);
       } else if (is_closing) {
         // Closing tags: only whitespace allowed before >
         if (c == ' ' || c == '\t' || c == '\n') {
@@ -4407,7 +4225,7 @@ class InlineParser {
         // Self-closing: must be followed by >
         if (end + 1 < text_.size() && text_[end + 1] == '>') {
           pos_ = end + 2;
-          return HtmlInline(text_.substr(start, pos_ - start));
+          return std::string_view(text_).substr(start, pos_ - start);
         }
         return {};  // / not followed by >
       } else if (c == ' ' || c == '\t' || c == '\n') {
@@ -4448,7 +4266,8 @@ class InlineParser {
           if (text_[end] == '"' || text_[end] == '\'') {
             bool double_quoted = text_[end] == '"';
             end = FindCached(double_quoted ? "\"" : "'", end + 1,
-                             double_quoted ? dquote_miss_ : squote_miss_);
+                             double_quoted ? MissKind::kDquote
+                                           : MissKind::kSquote);
             if (end == std::string_view::npos) [[unlikely]]
               return {};
             ++end;
@@ -4474,7 +4293,7 @@ class InlineParser {
     return {};
   }
 
-  Result<std::pair<std::pmr::string, std::pmr::string>> TryParseLinkTail() {
+  Result<std::pair<std::string, std::string>> TryParseLinkTail() {
     if (pos_ >= text_.size()) [[unlikely]]
       return {};
 
@@ -4483,8 +4302,8 @@ class InlineParser {
       ++pos_;
       SkipWhitespace();
 
-      std::pmr::string destination;
-      std::pmr::string title;
+      std::string destination;
+      std::string title;
 
       // Parse destination
       if (pos_ < text_.size() && text_[pos_] == '<') {
@@ -4576,7 +4395,9 @@ class InlineParser {
       if (pos_ >= text_.size()) [[unlikely]]
         return {};
 
-      std::string_view label(text_.data() + label_start, pos_ - label_start);
+      // (A copy of just the label: Safe C++ refuses a view of the text live
+      // across the LookupReference member call, which may change the state.)
+      std::string label(text_.substr(label_start, pos_ - label_start));
       ++pos_;
 
       if (label.empty()) [[unlikely]] {
@@ -4584,27 +4405,29 @@ class InlineParser {
         return {};  // Need to look up later
       }
 
-      return LookupReference(label);
+      std::string scratch;
+      return LookupReference(label, scratch);
     }
 
     return {};
   }
 
-  Result<std::pair<std::pmr::string, std::pmr::string>> LookupReference(
-      std::string_view label) {
-    if (!link_references_ || link_references_->empty()) return {};
+  // Looks up a link reference by label, normalizing into the caller-provided
+  // `scratch`; a const member, so it does not overlap the mutable `scratch`.
+  Result<std::pair<std::string, std::string>> LookupReference(
+      std::string_view label, std::string& scratch) const {
+    if (link_references_.empty()) return {};
 
     std::string_view normalized = label;
     if (!detail::IsNormalizedLinkLabel(label)) {
-      detail::NormalizeLinkLabelInto(label, label_scratch_);
-      normalized = label_scratch_;
+      detail::NormalizeLinkLabelInto(label, scratch);
+      normalized = scratch;
     }
-    auto it = link_references_->find(normalized);
-    if (it != link_references_->end()) {
-      return Result<std::pair<std::pmr::string, std::pmr::string>>::emplace(
-          it->second);
-    }
-    return {};
+    // (contains/at rather than find/iterator: Safe C++ refuses map iterators,
+    // so the pair is copied out via a string key.)
+    if (!link_references_.contains(normalized)) return {};
+    return std::optional<std::pair<std::string, std::string>>(
+        link_references_.at(std::string(normalized)));
   }
 
   void SkipWhitespace() {
@@ -4616,63 +4439,78 @@ class InlineParser {
   }
 
   // Append the plain-text rendering of `node_ids` (an image's alt text) to
-  // `out`. Recursion depth is bounded by kMaxInlineNesting.
-  void AppendAltText(const std::pmr::vector<InlineNodeId>& node_ids,
-                     std::pmr::string& out) {
+  // `out`. (An if/else chain rather than std::visit: Safe C++ forbids a lambda
+  // capturing a non-const object by reference.)
+  void AppendAltText(const std::vector<InlineNodeId>& node_ids,
+                     std::string& out) {
     for (InlineNodeId id : node_ids) {
-      std::visit(
-          [&out, this](const auto& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Text> || std::is_same_v<T, Code> ||
-                          std::is_same_v<T, Math>) {
-              out += arg.content;
-            } else if constexpr (std::is_same_v<T, SoftBreak> ||
-                                 std::is_same_v<T, HardBreak>) {
-              out += ' ';
-            } else if constexpr (std::is_same_v<T, Emphasis> ||
-                                 std::is_same_v<T, Strong> ||
-                                 std::is_same_v<T, Strikethrough> ||
-                                 std::is_same_v<T, Link>) {
-              AppendAltText(arg.children, out);
-            } else if constexpr (std::is_same_v<T, Image>) {
-              out += arg.alt_text;
-            }
-          },
-          (*inline_pool_)[id]);
+      const InlineNode& node = inline_pool_[id];
+      if (std::holds_alternative<Text>(node)) {
+        out += std::get<Text>(node).content;
+      } else if (std::holds_alternative<Code>(node)) {
+        out += std::get<Code>(node).content;
+      } else if (std::holds_alternative<Math>(node)) {
+        out += std::get<Math>(node).content;
+      } else if (std::holds_alternative<SoftBreak>(node) ||
+                 std::holds_alternative<HardBreak>(node)) {
+        out += ' ';
+      } else if (std::holds_alternative<Emphasis>(node)) {
+        // (Copy the children out: Safe C++ refuses a call that may change
+        // memory a borrow still in use points into.)
+        std::vector<InlineNodeId> children =
+            std::get<Emphasis>(node).children;
+        AppendAltText(children, out);
+      } else if (std::holds_alternative<Strong>(node)) {
+        std::vector<InlineNodeId> children = std::get<Strong>(node).children;
+        AppendAltText(children, out);
+      } else if (std::holds_alternative<Strikethrough>(node)) {
+        std::vector<InlineNodeId> children =
+            std::get<Strikethrough>(node).children;
+        AppendAltText(children, out);
+      } else if (std::holds_alternative<Link>(node)) {
+        std::vector<InlineNodeId> children = std::get<Link>(node).children;
+        AppendAltText(children, out);
+      } else if (std::holds_alternative<Image>(node)) {
+        out += std::get<Image>(node).alt_text;
+      }
     }
   }
 
-  // Resolve emphasis, strong emphasis, strikethrough and math spans among
-  // `delimiters` (in text order; `pos` indexes `nodes`), replacing `nodes`
-  // with the resulting node list.
-  //
-  // Mirrors cmark's process_emphasis in a single left-to-right pass: nodes
-  // are copied to an output list as the delimiters are visited, and a match
-  // collapses the output tail (the content after its opener) into a new
-  // container node. Potential openers wait on a stack; a match removes the
-  // openers between the opener and the closer (they can no longer match),
-  // and `openers_bottom` remembers, per closer kind, below which point a
-  // search already failed. Together these keep the pass linear in the
-  // number of nodes and delimiters.
-  void ProcessEmphasis(std::pmr::vector<InlineNodeId>& nodes,
-                       std::pmr::vector<DelimiterNode>& delimiters) {
+  // Resolve emphasis/strong/strikethrough/math spans among `delimiters`,
+  // replacing `nodes` with the result; mirrors cmark's process_emphasis (linear
+  // single pass: opener stack + per-closer-kind openers_bottom).
+  // Collapse emphasis_scratch_[opener_pos + 1, closer_pos) into `node`, keeping
+  // the opener/closer text nodes; returns the closer's new out position.
+  InlineNodeId Collapse(size_t opener_pos, size_t closer_pos,
+                        InlineNode&& node) {
+    std::vector<InlineNodeId>& out = state_.emphasis_scratch_;
+    InlineNodeId closer_id = out[closer_pos];
+    InlineNodeId id = AddToPool(std::move(node));
+    out.resize(opener_pos + 1);
+    out.push_back(id);
+    out.push_back(closer_id);
+    return out.size() - 1;
+  }
+
+  void ProcessEmphasis(std::vector<InlineNodeId>& nodes,
+                       std::vector<InlineState::DelimiterNode>& delimiters) {
     if (delimiters.empty()) [[unlikely]]
       return;
 
-    std::pmr::vector<InlineNodeId>& out = emphasis_scratch_;
+    std::vector<InlineNodeId>& out = state_.emphasis_scratch_;
     out.clear();
     out.reserve(nodes.size());
 
     // Pending openers: a delimiter index and the out position of its text.
     struct Opener {
-      size_t index;
-      size_t out_pos;
+      size_t index = 0;
+      size_t out_pos = 0;
     };
-    std::pmr::vector<Opener> openers;
+    std::vector<Opener> openers;
     // `latexmath` extension: indices into `openers` of the pending `$`
     // openers (mirrors md4c's DOLLAR_OPENERS). A closer matches only the TOP
     // one, with an equal run length; math spans do not nest.
-    std::pmr::vector<size_t> math_openers;
+    std::vector<size_t> math_openers;
     auto truncate_openers = [&](size_t n) {
       openers.resize(n);
       while (!math_openers.empty() && math_openers.back() >= n) {
@@ -4683,24 +4521,15 @@ class InlineParser {
     // openers_bottom: per closer kind (delimiter character, whether the
     // closer can open, run length mod 3), the delimiter index below which no
     // opener was found.
-    size_t openers_bottom[3][2][3] = {};
+    std::array<std::array<std::array<size_t, 3>, 2>, 3> openers_bottom{};
     auto kind_of = [](char c) { return c == '*' ? 0 : (c == '_' ? 1 : 2); };
 
-    // Collapse out[opener_pos + 1, closer_pos) into `node`, keeping the
-    // opener and closer text nodes; returns the closer's new out position.
-    auto collapse = [&](size_t opener_pos, size_t closer_pos,
-                        InlineNode&& node) {
-      InlineNodeId closer_id = out[closer_pos];
-      InlineNodeId id = AddToPool(std::move(node));
-      out.resize(opener_pos + 1);
-      out.push_back(id);
-      out.push_back(closer_id);
-      return out.size() - 1;
-    };
+    // (collapse() is a method below: Safe C++ refuses a local lambda that
+    // borrows and may outlive the call.)
 
     size_t in = 0;
     for (size_t di = 0; di < delimiters.size(); ++di) {
-      DelimiterNode& closer = delimiters[di];
+      InlineState::DelimiterNode& closer = delimiters[di];
       if (closer.pos < in || closer.pos >= nodes.size()) [[unlikely]]
         continue;
       while (in <= closer.pos) out.push_back(nodes[in++]);
@@ -4713,14 +4542,14 @@ class InlineParser {
                 closer.count) {
           size_t stack_idx = math_openers.back();
           Opener o = openers[stack_idx];
-          DelimiterNode& opener = delimiters[o.index];
+          InlineState::DelimiterNode& opener = delimiters[o.index];
 
           // The math content is verbatim: take the raw text between the two
           // runs (whatever inlines were parsed in it are discarded) and turn
           // it into text the same way md4c does - line breaks become a
           // single space, everything else (including multiple spaces) is
           // kept as-is.
-          std::pmr::string content;
+          std::string content;
           size_t text_begin = opener.text_pos + opener.count;
           size_t text_end = closer.text_pos;
           for (size_t i = text_begin; i < text_end; ++i) {
@@ -4732,7 +4561,7 @@ class InlineParser {
           Node(out[closer_pos]) = Text("");
           closer.active = false;
           for (size_t i = o.out_pos + 1; i < closer_pos; ++i) Release(out[i]);
-          collapse(o.out_pos, closer_pos,
+          Collapse(o.out_pos, closer_pos,
                    Math(std::move(content), closer.count == 2));
 
           // The opener and everything above it are consumed; discard all
@@ -4763,7 +4592,7 @@ class InlineParser {
         while (k > 0) {
           const Opener& o = openers[k - 1];
           if (o.index < bottom) break;
-          const DelimiterNode& opener = delimiters[o.index];
+          const InlineState::DelimiterNode& opener = delimiters[o.index];
           if (opener.active && opener.delimiter == closer.delimiter) {
             // Rule of 3: when either run can both open and close, the sum
             // of the run lengths must not be a multiple of 3 unless both
@@ -4780,8 +4609,10 @@ class InlineParser {
           --k;
         }
         // Past kMaxInlineNesting the delimiters stay literal text.
-        if (found && MaxDepth(out, openers[k - 1].out_pos + 1, closer_pos) >=
-                         detail::kMaxInlineNesting) {
+        if (found &&
+            MaxDepthOf(state_.emphasis_scratch_, state_.node_depth_,
+                       openers[k - 1].out_pos + 1, closer_pos) >=
+                detail::kMaxInlineNesting) {
           found = false;
         }
         if (!found) {
@@ -4791,10 +4622,11 @@ class InlineParser {
 
         size_t stack_idx = k - 1;
         Opener o = openers[stack_idx];
-        DelimiterNode& opener = delimiters[o.index];
-        std::pmr::vector<InlineNodeId> children(
-            out.begin() + static_cast<std::ptrdiff_t>(o.out_pos) + 1,
-            out.begin() + static_cast<std::ptrdiff_t>(closer_pos));
+        InlineState::DelimiterNode& opener = delimiters[o.index];
+        std::vector<InlineNodeId> children;
+        for (size_t ci = o.out_pos + 1; ci < closer_pos; ++ci) {
+          children.push_back(out[ci]);
+        }
 
         // GFM `strikethrough`: the opener and closer must have the SAME
         // number of tildes, and both whole runs are consumed. When the
@@ -4807,7 +4639,7 @@ class InlineParser {
             Node(out[closer_pos]) = Text("");
             Strikethrough strike;
             strike.children = std::move(children);
-            closer_pos = collapse(o.out_pos, closer_pos, std::move(strike));
+            closer_pos = Collapse(o.out_pos, closer_pos, std::move(strike));
           }
           opener.active = false;
           closer.active = false;
@@ -4847,7 +4679,7 @@ class InlineParser {
           closer.active = false;
         }
 
-        closer_pos = collapse(o.out_pos, closer_pos, std::move(emph_node));
+        closer_pos = Collapse(o.out_pos, closer_pos, std::move(emph_node));
         // Openers between the two runs can no longer match; neither can an
         // exhausted opener.
         truncate_openers(opener.active ? stack_idx + 1 : stack_idx);
@@ -4859,32 +4691,30 @@ class InlineParser {
     }
     while (in < nodes.size()) out.push_back(nodes[in++]);
 
-    // Drop the text nodes of fully consumed delimiter runs.
-    nodes.clear();
-    for (InlineNodeId id : out) {
-      const InlineNode& node = Node(id);
-      if (std::holds_alternative<Text>(node) &&
-          std::get<Text>(node).content.empty()) {
-        Release(id);
+    // Drop the text nodes of fully consumed delimiter runs and write the result
+    // back. (The keep/release split avoids a call that may change borrowed memory.)
+    std::vector<InlineNodeId> result;
+    result.reserve(out.size());
+    std::vector<InlineNodeId> to_release;
+    for (size_t i = 0; i < out.size(); ++i) {
+      InlineNodeId id = out[i];
+      bool empty_text = std::holds_alternative<Text>(inline_pool_[id]) &&
+                        std::get<Text>(inline_pool_[id]).content.empty();
+      if (empty_text) {
+        to_release.push_back(id);
         continue;
       }
-      nodes.push_back(id);
+      result.push_back(id);
     }
+    for (InlineNodeId id : to_release) Release(id);
+    nodes = std::move(result);
   }
 
   // ===========================================================================
   // GFM `autolink` extension
-  //
-  // Mirrors cmark-gfm's autolink.c. Recognises three kinds of autolink in plain
-  // text (no angle brackets):
-  //   * extended www autolink:  `www.` + valid domain (+ optional path)
-  //   * extended url autolink:  `http://` / `https://` / `ftp://` + domain
-  //   * extended email autolink: local-part@domain
-  // This runs as a postprocess over the top-level inline nodes after emphasis,
-  // splitting Text nodes into Text/Link sequences. It is intentionally limited
-  // to top-level text (text inside links/images/emphasis is already in the pool
-  // and, per the GFM spec tests, autolinks do not nest inside other inlines).
   // ===========================================================================
+  // Port of cmark-gfm's autolink.c: recognises www/url/email autolinks in
+  // top-level plain text as a postprocess over the inline nodes after emphasis.
 
   enum class AutolinkKind { None, Www, Url, Email };
 
@@ -4913,21 +4743,22 @@ class InlineParser {
 
   // Case-insensitive match of one of the safe URL schemes at `pos`; returns the
   // number of scheme characters (including `://`) or 0 if no scheme matches.
-  static size_t MatchScheme(std::string_view text, size_t pos) {
-    auto matches = [&](const char* scheme) {
-      size_t n = std::char_traits<char>::length(scheme);
-      if (pos + n > text.size()) return false;
-      for (size_t i = 0; i < n; ++i) {
-        if (detail::CaseFold(static_cast<unsigned char>(text[pos + i])) !=
-            scheme[i]) {
-          return false;
-        }
+  static bool MatchesSchemeAt(std::string_view text, size_t pos,
+                              std::string_view scheme) {
+    if (pos + scheme.size() > text.size()) return false;
+    for (size_t i = 0; i < scheme.size(); ++i) {
+      if (detail::CaseFold(static_cast<unsigned char>(text[pos + i])) !=
+          scheme[i]) {
+        return false;
       }
-      return true;
-    };
-    if (matches("https://")) return 8;
-    if (matches("http://")) return 7;
-    if (matches("ftp://")) return 6;
+    }
+    return true;
+  }
+
+  static size_t MatchScheme(std::string_view text, size_t pos) {
+    if (MatchesSchemeAt(text, pos, "https://")) return 8;
+    if (MatchesSchemeAt(text, pos, "http://")) return 7;
+    if (MatchesSchemeAt(text, pos, "ftp://")) return 6;
     return 0;
   }
 
@@ -5044,7 +4875,7 @@ class InlineParser {
         return 0;
       }
     }
-    if (pos + 4 > text.size() || text.compare(pos, 4, "www.") != 0) {
+    if (pos + 4 > text.size() || text.substr(pos, 4) != std::string_view("www.")) {
       return 0;
     }
     size_t domain_len = CheckDomain(text, pos, /*allow_short=*/false);
@@ -5154,46 +4985,43 @@ class InlineParser {
     return 0;
   }
 
-  std::pmr::string MakeAutolinkDestination(std::string_view matched,
+  std::string MakeAutolinkDestination(std::string_view matched,
                                            AutolinkKind kind) const {
     // Percent-encode like every other link destination.
     if (kind == AutolinkKind::Www) {
-      return detail::EncodeUrl(std::pmr::string("http://") +
-                               std::pmr::string(matched));
+      return detail::EncodeUrl(std::string("http://") +
+                               std::string(matched));
     }
     if (kind == AutolinkKind::Email) {
-      return detail::EncodeUrl(std::pmr::string("mailto:") +
-                               std::pmr::string(matched));
+      return detail::EncodeUrl(std::string("mailto:") +
+                               std::string(matched));
     }
     return detail::EncodeUrl(matched);
   }
 
-  // Splits a single text span into Text/Link nodes, replacing any extended
-  // autolinks with Link nodes (the matched text becomes the link label and the
-  // scheme-appropriate URI becomes the destination).
-  // `id` is a Text node; when it contains no autolink it is kept as is.
-  void SplitAutolinks(InlineNodeId id, std::pmr::vector<InlineNodeId>& out) {
-    std::string_view text = std::get<Text>(Node(id)).content;
+  // Splits the Text node `id` at extended autolinks, pushing the resulting
+  // node IDs onto `state_.result_scratch_`; kept as is when it contains none.
+  void SplitAutolinks(InlineNodeId id) {
+    std::vector<InlineNodeId>& out = state_.result_scratch_;
+    std::string text = std::get<Text>(Node(id)).content;
     if (text.empty()) return;
+    std::string_view text_view{text};
     size_t text_start = 0;
     size_t pos = 0;
     bool matched_any = false;
-    auto flush = [&](size_t upto) {
-      if (text_start < upto) {
-        Emit<Text>(out, text.substr(text_start, upto - text_start));
-      }
-      text_start = upto;
-    };
-    while (pos < text.size()) {
+    while (pos < text_view.size()) {
       AutolinkKind kind;
-      size_t match = TryMatchAutolink(text, pos, kind);
+      size_t match = TryMatchAutolink(text_view, pos, kind);
       if (match > 0) {
-        flush(pos);
-        std::string_view matched = text.substr(pos, match);
+        if (text_start < pos) {
+          out.push_back(Emit<Text>(std::string(text_view.substr(text_start, pos - text_start))));
+        }
+        text_start = pos;
+        std::string matched{text_view.substr(pos, match)};
         Link link;
         link.destination = MakeAutolinkDestination(matched, kind);
-        link.children.push_back(AddToPool(Text(matched)));
-        Emit<Link>(out, std::move(link));
+        link.children.push_back(AddToPool(Text(std::string(matched))));
+        out.push_back(Emit<Link>(std::move(link)));
         pos += match;
         text_start = pos;
         matched_any = true;
@@ -5205,67 +5033,62 @@ class InlineParser {
       out.push_back(id);
       return;
     }
-    flush(text.size());
+    if (text_start < text_view.size()) {
+      out.push_back(Emit<Text>(std::string(text_view.substr(text_start))));
+    }
     Release(id);
   }
 
-  void PostprocessAutolinks(std::pmr::vector<InlineNodeId>& nodes) {
-    // First consolidate adjacent text nodes. The inline parser splits text at
-    // special characters (e.g. `_` emphasis markers that do not form emphasis),
-    // which can fragment an autolink such as `a.b-c_d@a.b`. Merging the runs
-    // restores the full span so detection sees it whole. Adjacent text nodes
-    // are normally contiguous slices of the input, so the common case is a
-    // cheap view extension; a persistent copy is only needed for the rare
-    // non-contiguous run.
-    // Each run of adjacent text nodes is merged at once (a single copy for a
-    // non-contiguous run), keeping this linear in the text size.
-    std::pmr::vector<InlineNodeId>& consolidated = autolink_scratch_;
+  // `nodes` is the caller's result vector (aliased to a state scratch vector),
+  // reached through `state_` to avoid a Safe C++ overlapping-argument error.
+  void PostprocessAutolinks() {
+    std::vector<InlineNodeId>& nodes = state_.result_scratch_;
+    // First consolidate adjacent text nodes (the inline parser can fragment an
+    // autolink, e.g. `a.b-c_d@a.b`); each run is merged at once, in linear time.
+    std::vector<InlineNodeId>& consolidated = state_.autolink_scratch_;
     consolidated.clear();
-    auto is_text = [this](InlineNodeId id) {
-      return std::holds_alternative<Text>(Node(id));
-    };
-    for (size_t i = 0; i < nodes.size();) {
-      InlineNodeId first = nodes[i];
+    std::vector<InlineNodeId> snapshot = nodes;
+    for (size_t i = 0; i < snapshot.size();) {
+      InlineNodeId first = snapshot[i];
       consolidated.push_back(first);
       size_t run_end = i + 1;
-      if (!is_text(first)) {
+      if (!std::holds_alternative<Text>(Node(first))) {
         i = run_end;
         continue;
       }
-      bool contiguous = true;
       size_t run_size = std::get<Text>(Node(first)).content.size();
-      while (run_end < nodes.size() && is_text(nodes[run_end])) {
-        std::string_view prev =
-            std::get<Text>(Node(nodes[run_end - 1])).content;
-        std::string_view cur = std::get<Text>(Node(nodes[run_end])).content;
-        if (cur.data() != prev.data() + prev.size()) contiguous = false;
-        run_size += cur.size();
+      while (run_end < snapshot.size() &&
+             std::holds_alternative<Text>(Node(snapshot[run_end]))) {
+        run_size +=
+            std::get<Text>(Node(snapshot[run_end])).content.size();
         ++run_end;
       }
       if (run_end - i > 1) {
-        std::string_view head = std::get<Text>(Node(first)).content;
-        std::string_view merged_view;
-        if (contiguous) {
-          merged_view = std::string_view(head.data(), run_size);
-        } else {
-          std::pmr::string merged;
-          merged.reserve(run_size);
-          for (size_t j = i; j < run_end; ++j) {
-            merged.append(std::get<Text>(Node(nodes[j])).content);
-          }
-          merged_view = StoreString(merged);
+        // Merge the run into its first node (nodes own their text, so always
+        // concatenate).
+        std::string merged;
+        merged.reserve(run_size);
+        for (size_t j = i; j < run_end; ++j) {
+          merged.append(std::get<Text>(Node(snapshot[j])).content);
         }
-        std::get<Text>(Node(first)).content = merged_view;
-        for (size_t j = i + 1; j < run_end; ++j) Release(nodes[j]);
+        std::get<Text>(Node(first)).content = std::move(merged);
+        for (size_t j = i + 1; j < run_end; ++j) Release(snapshot[j]);
       }
       i = run_end;
     }
 
-    // Then split any text nodes that contain extended autolinks.
+    // Then split text nodes containing extended autolinks. (holds_alternative
+    // flags are collected up front: Safe C++ forbids calls that may change
+    // memory a live borrow points into.)
+    std::vector<uint8_t> is_text(consolidated.size());
+    for (size_t i = 0; i < consolidated.size(); ++i) {
+      is_text[i] = std::holds_alternative<Text>(Node(consolidated[i])) ? 1 : 0;
+    }
     nodes.clear();
-    for (InlineNodeId id : consolidated) {
-      if (std::holds_alternative<Text>(Node(id))) {
-        SplitAutolinks(id, nodes);
+    for (size_t i = 0; i < consolidated.size(); ++i) {
+      InlineNodeId id = consolidated[i];
+      if (is_text[i]) {
+        SplitAutolinks(id);
       } else {
         nodes.push_back(id);
       }
@@ -5319,14 +5142,6 @@ class BlockParser {
 
   BlockParser() = default;
 
-  // Parser whose transient buffers (line offsets, paragraph line lists) come
-  // from `scratch`; used for the nested parsers of container blocks so they
-  // share the enclosing Parse()'s scratch arena.
-  explicit BlockParser(std::pmr::memory_resource* scratch)
-      : lines_(OrDefault(scratch)),
-        para_lines_(OrDefault(scratch)),
-        scratch_(scratch) {}
-
   Document Parse(std::string_view input) { return Parse(input, LinkRefMap()); }
 
   // Parse input as a fresh document, but pre-seed its link reference map with
@@ -5340,16 +5155,12 @@ class BlockParser {
   // As above, taking ownership of `initial_refs` (no copy). The returned
   // Document's link_references holds them plus the definitions in `input`.
   Document Parse(std::string_view input, LinkRefMap&& initial_refs) {
-    // Transient parse buffers (container contents re-parsed by nested
-    // parsers, their line tables, paragraph text awaiting inline parsing) are
-    // bump-allocated from an arena released when the parse ends. Declared
-    // before `doc` so it outlives the Document if an exception unwinds.
-    std::pmr::monotonic_buffer_resource arena(input.size() / 2 + 1024);
-    ScratchScope scratch_scope(this, &arena);
     Document doc;
     doc.link_references = std::move(initial_refs);
-    std::pmr::vector<BlockNode> top_blocks;
-    ParseBlocksInto(input, doc, top_blocks);
+    std::vector<BlockNode> top_blocks;
+    size_t nested_bytes = 0;
+    ParseBlocksInto(input, doc, top_blocks, nested_bytes);
+    nested_bytes_owned_ = nested_bytes;
     doc.children = std::move(top_blocks);
 
     ParseAllInlines(doc, input.size());
@@ -5364,60 +5175,22 @@ class BlockParser {
     // roughly one node per 10 bytes) so it rarely has to grow, as every growth
     // step moves each node.
     doc.inline_nodes.reserve(input_size / 10 + 16);
-    InlineParser inline_parser(&doc.link_references, &doc.string_storage,
-                               &doc.inline_nodes);
-    inline_parser.enable_autolink = enable_autolink;
-    inline_parser.enable_strikethrough = enable_strikethrough;
-    inline_parser.enable_latex_math = enable_latex_math;
-
-    // Inline nodes view their text in Document-owned storage. Size the first
-    // storage chunk to hold all block text at once (every block lives in
-    // either doc.children or doc.block_nodes).
-    size_t total = 0;
-    auto count = [&total](const BlockNode& block) {
-      if (auto* para = std::get_if<Paragraph>(&block)) {
-        total += para->raw_content.size();
-      } else if (auto* heading = std::get_if<Heading>(&block)) {
-        total += heading->raw_content.size();
-      } else if (auto* table = std::get_if<Table>(&block)) {
-        for (const auto& row : table->rows) {
-          for (const auto& cell : row.cells) total += cell.raw_content.size();
-        }
-      }
-    };
-    for (const auto& block : doc.children) count(block);
-    for (const auto& block : doc.block_nodes) count(block);
-    if (total > 0) inline_parser.ReserveStorage(total);
-
-    ParseInlines(doc.children, inline_parser);
-
-    // No string in the returned Document may refer to the scratch arena,
-    // which dies with the Parse() call (every raw_content reached above has
-    // already been reset; this catches any that were not).
-    if (scratch_) {
-      auto release = [this](BlockNode& block) {
-        std::pmr::string* raw = nullptr;
-        if (auto* para = std::get_if<Paragraph>(&block)) {
-          raw = &para->raw_content;
-        } else if (auto* heading = std::get_if<Heading>(&block)) {
-          raw = &heading->raw_content;
-        }
-        if (raw && raw->get_allocator().resource() == scratch_) {
-          ResetString(*raw);
-        }
-      };
-      for (auto& block : doc.children) release(block);
-      for (auto& block : doc.block_nodes) release(block);
+    InlineState state;
+    // (Move the blocks out first: passing doc.children[i] and doc together is an
+    // overlapping-argument error, and ParseInlinesBlock may move what doc holds.)
+    std::vector<BlockNode> blocks = std::move(doc.children);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      ParseInlinesBlock(blocks[i], doc, state);
     }
+    doc.children = std::move(blocks);
   }
 
-  // Copy a block's raw text into Document storage and release the original
-  // (raw_content is only needed until inlines are parsed).
-  static std::string_view StableText(std::pmr::string& raw,
-                                     InlineParser& parser) {
-    std::string_view stable = parser.StoreString(raw);
-    ResetString(raw);
-    return stable;
+  // Move a block's raw text out and release the original; the moved-out string
+  // outlives the InlineParser that borrows it, and the AST keeps no text.
+  static std::string StableText(std::string& raw) {
+    std::string out;
+    out.swap(raw);
+    return out;
   }
 
   // Extract only the link reference definitions from `input` into `out`,
@@ -5430,36 +5203,65 @@ class BlockParser {
   }
 
   void ParseBlocksInto(std::string_view input, Document& doc,
-                       std::pmr::vector<BlockNode>& blocks,
-                       bool input_no_nulls = false) {
+                       std::vector<BlockNode>& blocks,
+                       size_t& nested_bytes, bool input_no_nulls = false,
+                       size_t nested_budget = 0) {
+    // The nested-content budget counter is shared by all parsers of one parse
+    // (top-level parser owns it); Safe C++ forbids addresses, so it is threaded
+    // through as a reference parameter.
+    const size_t input_size = input.size();
+    const bool input_ends_with_break =
+        !input.empty() && (input.back() == '\n' || input.back() == '\r');
+    const bool input_has_bracket =
+        input.find('[') != std::string_view::npos;
     if (depth_ == 0) {
       // A new document: reset the nested content budget.
-      nested_bytes_owned_ = 0;
-      nested_bytes_ = &nested_bytes_owned_;
-      nested_budget_ = input.size() > (static_cast<size_t>(-1) -
-                                       detail::kNestedContentSlack) /
-                                          detail::kMaxNestedContentFactor
-                           ? static_cast<size_t>(-1)
-                           : input.size() * detail::kMaxNestedContentFactor +
-                                 detail::kNestedContentSlack;
+      nested_bytes = 0;
+      nested_budget = input_size >
+                              (static_cast<size_t>(-1) -
+                               detail::kNestedContentSlack) /
+                                  detail::kMaxNestedContentFactor
+                          ? static_cast<size_t>(-1)
+                          : input_size * detail::kMaxNestedContentFactor +
+                                detail::kNestedContentSlack;
     }
-    doc_ = &doc;
     lines_.Reset(input, input_no_nulls);
-    line_idx_ = 0;
-    parent_link_refs_ = &doc.link_references;
+    ParseBlocksTail(doc, blocks, nested_bytes, nested_budget,
+                    input_ends_with_break, input_has_bracket);
+  }
 
-    // The top-level parse reaches this point before any nested parser, so
-    // size the pools for nested blocks and top-level blocks from its line
-    // count (every growth step moves each block).
-    if (doc.block_nodes.capacity() == 0) {
-      doc.block_nodes.reserve(lines_.size() / 4 + 8);
+  // As ParseBlocksInto, but takes ownership of `input` (moved into the line
+  // buffer); used for parser-built container content, guaranteed NUL-free.
+  void ParseBlocksIntoOwned(std::string&& input, Document& doc,
+                            std::vector<BlockNode>& blocks,
+                            size_t& nested_bytes, size_t nested_budget = 0) {
+    // Everything the tail needs from `input` is computed before the move.
+    const bool input_ends_with_break =
+        !input.empty() && (input.back() == '\n' || input.back() == '\r');
+    const bool input_has_bracket =
+        input.find('[') != std::string_view::npos;
+    lines_.ResetOwned(std::move(input));
+    ParseBlocksTail(doc, blocks, nested_bytes, nested_budget,
+                    input_ends_with_break, input_has_bracket);
+  }
+
+  // Shared tail of ParseBlocksInto/ParseBlocksIntoOwned, once the lines are set
+  // up; `input_ends_with_break`/`input_has_bracket` describe the loaded input.
+  void ParseBlocksTail(Document& doc, std::vector<BlockNode>& blocks,
+                       size_t& nested_bytes, size_t nested_budget,
+                       bool input_ends_with_break, bool input_has_bracket) {
+    line_idx_ = 0;
+
+    // The top-level parse reaches this point before any nested parser, so size
+    // the pool for top-level blocks from its line count (growth moves blocks).
+    if (blocks.capacity() == 0) {
       blocks.reserve(blocks.size() + lines_.size() / 8 + 8);
     }
 
     // Number of real lines: LineBuffer appends one empty artifact line when
     // the input ends with a line terminator; that artifact is not content.
     real_line_count_ = lines_.size();
-    if (!input.empty() && (input.back() == '\n' || input.back() == '\r')) {
+    if (input_ends_with_break) {
       --real_line_count_;
     }
 
@@ -5467,13 +5269,13 @@ class BlockParser {
     last_top_block_terminated = true;
 
     // First pass: extract link reference definitions (skip if no '[' present)
-    if (input.find('[') != std::string_view::npos) {
+    if (input_has_bracket) {
       ExtractLinkReferences(doc.link_references);
     }
 
     // Second pass: parse blocks
     line_idx_ = 0;
-    ParseBlocks(blocks);
+    ParseBlocks(blocks, doc, nested_bytes, nested_budget);
   }
 
  private:
@@ -5481,8 +5283,7 @@ class BlockParser {
   // pointing into single buffer, vs vector<string> with many allocations
   detail::LineBuffer lines_;
   size_t line_idx_ = 0;
-  LinkRefMap* parent_link_refs_ = nullptr;
-  Document* doc_ = nullptr;
+
 
   // Real (non-artifact) line count of the current input, set by
   // ParseBlocksInto. A block that consumes lines up to (but not past) the
@@ -5492,21 +5293,6 @@ class BlockParser {
   bool last_html_end_condition_found_ = true;
   size_t last_table_start_line_ = 0;
 
-  // Scratch line list reused by ParseParagraph.
-  std::pmr::vector<std::string_view> para_lines_;
-
-  // Arena for transient parse buffers (see Parse()); null when parsing
-  // through ParseBlocksInto() directly, in which case the default resource
-  // is used.
-  std::pmr::memory_resource* scratch_ = nullptr;
-
-  static std::pmr::memory_resource* OrDefault(
-      std::pmr::memory_resource* resource) {
-    return resource ? resource : std::pmr::get_default_resource();
-  }
-
-  std::pmr::memory_resource* Scratch() const { return OrDefault(scratch_); }
-
   // Container nesting depth of this parser (0 for the top-level document).
   int depth_ = 0;
 
@@ -5515,28 +5301,28 @@ class BlockParser {
   // (see kMaxNestedContentFactor).
   // (Set by ParseBlocksInto on the top-level parser before any use.)
   size_t nested_bytes_owned_ = 0;
-  size_t* nested_bytes_ = nullptr;
-  size_t nested_budget_ = 0;
 
-  // Parse the content of a container block (block quote, list item, details
-  // section) into `out` with a nested parser that inherits this parser's
-  // settings. Past kMaxBlockNesting (each level recurses) or the nested
-  // content budget, the content is not parsed as blocks but kept as one
-  // paragraph of literal text.
-  void ParseNestedInto(std::string_view content,
-                       std::pmr::vector<BlockNode>& out) {
-    bool flatten =
-        depth_ + 1 >= detail::kMaxBlockNesting ||
-        (nested_bytes_ && content.size() > nested_budget_ - *nested_bytes_);
-    if (!flatten && nested_bytes_) *nested_bytes_ += content.size();
+  // Parse a container block's content into `out` with a nested parser that
+  // inherits this parser's settings; past kMaxBlockNesting or the nested content
+  // budget, the content is kept as one paragraph of literal text. Takes
+  // `content` by rvalue reference: the nested parser moves it into its line
+  // buffer instead of copying it.
+  void ParseNestedInto(std::string&& content,
+                       std::vector<BlockNode>& out, Document& doc,
+                       size_t& nested_bytes, size_t nested_budget) {
+    bool flatten = depth_ + 1 >= detail::kMaxBlockNesting ||
+                   content.size() > nested_budget - nested_bytes;
+    if (!flatten) nested_bytes += content.size();
     if (flatten) [[unlikely]] {
-      std::pmr::string raw(Scratch());
+      std::string raw;
       raw.reserve(content.size());
       size_t pos = 0;
       while (pos < content.size()) {
         size_t end = content.find('\n', pos);
         if (end == std::string_view::npos) end = content.size();
-        std::string_view line = detail::Trim(content.substr(pos, end - pos));
+        std::string_view raw_line =
+            std::string_view(content).substr(pos, end - pos);
+        std::string_view line = detail::Trim(raw_line);
         if (!line.empty() && line[0] == '\x01') line.remove_prefix(1);
         if (!line.empty()) {
           if (!raw.empty()) raw += '\n';
@@ -5550,52 +5336,25 @@ class BlockParser {
       out.emplace_back(std::in_place_type<Paragraph>, std::move(para));
       return;
     }
-    BlockParser nested(scratch_);
+    BlockParser nested;
     nested.enable_tables = enable_tables;
     nested.enable_autolink = enable_autolink;
     nested.enable_strikethrough = enable_strikethrough;
     nested.enable_latex_math = enable_latex_math;
     nested.enable_tasklist = enable_tasklist;
     nested.depth_ = depth_ + 1;
-    nested.nested_bytes_ = nested_bytes_;
-    nested.nested_budget_ = nested_budget_;
-    nested.ParseBlocksInto(content, *doc_, out, /*input_no_nulls=*/true);
+    nested.ParseBlocksIntoOwned(std::move(content), doc, out, nested_bytes,
+                                nested_budget);
   }
 
-  // Installs `arena` as the scratch resource for the duration of a Parse().
-  struct ScratchScope {
-    ScratchScope(BlockParser* parser, std::pmr::memory_resource* arena)
-        : parser_(parser), saved_(parser->scratch_) {
-      parser->scratch_ = arena;
-    }
-    ~ScratchScope() { parser_->scratch_ = saved_; }
-    ScratchScope(const ScratchScope&) = delete;
-    ScratchScope& operator=(const ScratchScope&) = delete;
-    BlockParser* parser_;
-    std::pmr::memory_resource* saved_;
-  };
-
-  // Replace `s` with an empty string on the default resource (plain
-  // assignment would keep an arena allocator, as polymorphic_allocator does
-  // not propagate on assignment).
-  static void ResetString(std::pmr::string& s) {
-    std::destroy_at(&s);
-    std::construct_at(&s);
-  }
-
-  // Set a block's raw_content to `lines` joined, allocated from the scratch
-  // arena (it is only needed until inlines are parsed).
-  void SetRawContent(std::pmr::string& raw,
-                     const std::pmr::vector<std::string_view>& lines) {
-    std::destroy_at(&raw);
-    std::construct_at(&raw, JoinLines(lines, Scratch()));
-  }
+  // Replace `s` with an empty string.
+  static void ResetString(std::string& s) { s.clear(); }
 
   // Record the block just pushed onto `blocks` as the last top-level block.
   // `iter_start_line` is the line on which the producing loop iteration began;
   // for tables the block actually starts later (at the header row), so the
   // line remembered by TryBuildTable is used instead.
-  void RecordLastTopBlock(const std::pmr::vector<BlockNode>& blocks,
+  void RecordLastTopBlock(const std::vector<BlockNode>& blocks,
                           size_t iter_start_line) {
     const BlockNode& last = blocks.back();
     last_top_block_start_line =
@@ -5607,39 +5366,36 @@ class BlockParser {
     // real line (blank line, interrupt, closing fence, end condition) and
     // cannot absorb further lines.
     bool terminated = last_top_block_end_line < real_line_count_;
-    std::visit(
-        [this, &terminated](const auto& n) {
-          using T = std::decay_t<decltype(n)>;
-          if constexpr (std::is_same_v<T, Heading> ||
-                        std::is_same_v<T, ThematicBreak>) {
-            // Atomic single-line blocks are final as soon as their line has
-            // been seen.
-            terminated = true;
-          } else if constexpr (std::is_same_v<T, CodeBlock>) {
-            if (n.is_fenced) {
-              // A fence consumes to its closing fence or to end-of-input;
-              // only the closing fence makes it final (a fence closed on the
-              // final real line has end_line >= real_line_count_).
-              terminated = last_fence_found_closing_;
-            }
-            // Indented code: general rule (blank line terminates, EOF does not).
-          } else if constexpr (std::is_same_v<T, DetailsBlock>) {
-            // A section closed by </details> is complete; one that reached
-            // end-of-input without the closing tag may still grow.
-            terminated = n.closed;
-          } else if constexpr (std::is_same_v<T, HtmlBlock>) {
-            if (n.block_type <= 5) {
-              // Types 1-5 consume to the end-condition line or end-of-input.
-              terminated = last_html_end_condition_found_;
-            }
-            // Types 6-7: general rule (a real blank line terminates; the
-            // trailing-newline artifact line does not).
-          }
-          // Paragraph, List, BlockQuote, Table: general rule. Lists and
-          // block quotes can be re-opened after a blank line by a further
-          // item/quote line, so reaching end-of-input leaves them open.
-        },
-        last);
+    // (An if/else chain rather than std::visit with a capturing lambda:
+    // Safe C++ refuses a lambda capturing `this` in a non-const method.)
+    if (std::holds_alternative<Heading>(last) ||
+        std::holds_alternative<ThematicBreak>(last)) {
+      // Atomic single-line blocks are final as soon as their line has been
+      // seen.
+      terminated = true;
+    } else if (std::holds_alternative<CodeBlock>(last)) {
+      const CodeBlock& n = std::get<CodeBlock>(last);
+      if (n.is_fenced) {
+        // A fence consumes to its closing fence or end-of-input; only the
+        // closing fence makes it final (end_line >= real_line_count_).
+        terminated = last_fence_found_closing_;
+      }
+      // Indented code: general rule (blank line terminates, EOF does not).
+    } else if (std::holds_alternative<DetailsBlock>(last)) {
+      // A section closed by </details> is complete; one that reached
+      // end-of-input without the closing tag may still grow.
+      terminated = std::get<DetailsBlock>(last).closed;
+    } else if (std::holds_alternative<HtmlBlock>(last)) {
+      const HtmlBlock& n = std::get<HtmlBlock>(last);
+      if (n.block_type <= 5) {
+        // Types 1-5 consume to the end-condition line or end-of-input.
+        terminated = last_html_end_condition_found_;
+      }
+      // Types 6-7: general rule (a real blank line terminates; the
+      // trailing-newline artifact line does not).
+    }
+    // Paragraph, List, BlockQuote, Table: general rule. Lists and block quotes
+    // can be re-opened after a blank line, so end-of-input leaves them open.
     last_top_block_terminated = terminated;
     has_last_top_block = true;
   }
@@ -5656,7 +5412,7 @@ class BlockParser {
   }
 
   // Helper to find closing bracket accounting for escapes
-  size_t FindClosingBracket(std::string_view s, size_t start) {
+  static size_t FindClosingBracket(std::string_view s, size_t start) {
     for (size_t i = start; i < s.size(); ++i) {
       if (s[i] == '\\' && i + 1 < s.size()) {
         ++i;  // Skip escaped character
@@ -5684,7 +5440,8 @@ class BlockParser {
   }
 
   // Helper to parse destination with balanced parentheses
-  std::pair<std::pmr::string, size_t> ParseLinkDestination(std::string_view s) {
+  static std::pair<std::string, size_t> ParseLinkDestination(
+      std::string_view s) {
     if (s.empty()) [[unlikely]]
       return {"", 0};
 
@@ -5694,7 +5451,7 @@ class BlockParser {
         if (s[i] == '\\' && i + 1 < s.size()) {
           ++i;
         } else if (s[i] == '>') {
-          return {std::pmr::string(s.substr(1, i - 1)), i + 1};
+          return {std::string(s.substr(1, i - 1)), i + 1};
         } else if (s[i] == '<' || s[i] == '\n') [[unlikely]] {
           return {"", 0};
         }
@@ -5725,7 +5482,7 @@ class BlockParser {
     }
     if (paren_depth != 0) [[unlikely]]
       return {"", 0};
-    return {std::pmr::string(s.substr(0, end)), end};
+    return {std::string(s.substr(0, end)), end};
   }
 
   void ExtractLinkReferences(LinkRefMap& refs) {
@@ -5860,8 +5617,10 @@ class BlockParser {
 
       // Find closing bracket (handling escapes, may span multiple lines)
       size_t start_line = line_idx_;
-      std::pmr::string label_raw;
-      std::string_view rest;
+      std::string label_raw;
+      // (Owning: `rest` outlives the Advance() calls below; Safe C++ refuses a
+      // borrow of the line buffer live across a member call.)
+      std::string rest;
       bool found_close = false;
 
       // First check if closing bracket is on the same line
@@ -5869,13 +5628,13 @@ class BlockParser {
       if (close_bracket != std::string_view::npos &&
           close_bracket + 1 < trimmed.size() &&
           trimmed[close_bracket + 1] == ':') {
-        label_raw = std::pmr::string(trimmed.substr(1, close_bracket - 1));
-        rest = detail::TrimLeft(trimmed.substr(close_bracket + 2));
+        label_raw = std::string(trimmed.substr(1, close_bracket - 1));
+        rest.assign(detail::TrimLeft(trimmed.substr(close_bracket + 2)));
         found_close = true;
         Advance();
       } else {
         // Try multi-line label (label can span multiple lines)
-        label_raw = std::pmr::string(trimmed.substr(1));  // Content after '['
+        label_raw = std::string(trimmed.substr(1));  // Content after '['
         Advance();
 
         // Collect lines until we find ']:' (limit to reasonable number of
@@ -5900,8 +5659,8 @@ class BlockParser {
             }
             if (valid) {
               label_raw += '\n';
-              label_raw += std::pmr::string(next_trimmed.substr(0, colon_pos));
-              rest = detail::TrimLeft(next_trimmed.substr(colon_pos + 2));
+              label_raw += std::string(next_trimmed.substr(0, colon_pos));
+              rest.assign(detail::TrimLeft(next_trimmed.substr(colon_pos + 2)));
               found_close = true;
               Advance();
               break;
@@ -5915,7 +5674,7 @@ class BlockParser {
 
           // Continue collecting label content
           label_raw += '\n';
-          label_raw += std::pmr::string(next_trimmed);
+          label_raw += std::string(next_trimmed);
           Advance();
           ++lines_collected;
         }
@@ -5938,7 +5697,7 @@ class BlockParser {
 
       // Normalize label for matching (WITHOUT decoding escapes per CommonMark
       // spec)
-      std::pmr::string normalized = detail::NormalizeLinkLabel(label_raw);
+      std::string normalized = detail::NormalizeLinkLabel(label_raw);
       if (normalized.empty()) [[unlikely]] {
         line_idx_ = start_line;
         prev_line_had_content = true;
@@ -5961,7 +5720,7 @@ class BlockParser {
           Advance();
           continue;
         }
-        rest = detail::TrimLeft(next_line);
+        rest.assign(detail::TrimLeft(next_line));
         Advance();
       }
 
@@ -5974,14 +5733,14 @@ class BlockParser {
         Advance();
         continue;
       }
-      std::pmr::string destination = detail::DecodeEscapesAndEntities(dest_raw);
+      std::string destination = detail::DecodeEscapesAndEntities(dest_raw);
       auto rest_after_dest = rest.substr(dest_len);
       bool has_whitespace_before_title =
           rest_after_dest.size() != detail::TrimLeft(rest_after_dest).size();
-      rest = detail::TrimLeft(rest_after_dest);
+      rest.assign(detail::TrimLeft(rest_after_dest));
 
       // Parse optional title (may be on same line or next line)
-      std::pmr::string title;
+      std::string title;
       bool title_valid = true;
       bool title_on_new_line = false;
       size_t pre_title_line = line_idx_;
@@ -6009,11 +5768,13 @@ class BlockParser {
         } else {
           char open_char = rest[0];
           char close_char = (open_char == '(') ? ')' : open_char;
-          std::pmr::string title_content;
+          std::string title_content;
           size_t i = 1;
 
-          // Title can span multiple lines
-          while (title_valid) {
+          // Title can span multiple lines. (A flag rather than goto/label:
+          // Safe C++ accepts only the constructs it can check.)
+          bool title_done = false;
+          while (title_valid && !title_done) {
             while (i < rest.size()) {
               if (rest[i] == '\\' && i + 1 < rest.size()) {
                 title_content += rest[i];
@@ -6021,13 +5782,15 @@ class BlockParser {
                 i += 2;
               } else if (rest[i] == close_char) {
                 // Found closing - rest must be whitespace only
-                auto after = detail::TrimLeft(rest.substr(i + 1));
+                std::string_view after =
+                    detail::TrimLeft(std::string_view(rest).substr(i + 1));
                 if (!after.empty()) {
                   title_valid = false;
                 } else {
                   title = detail::DecodeEscapesAndEntities(title_content);
                 }
-                goto title_done;
+                title_done = true;
+                break;
               } else if (rest[i] == '\n') {
                 title_content += rest[i];
                 ++i;
@@ -6036,6 +5799,7 @@ class BlockParser {
                 ++i;
               }
             }
+            if (title_done) break;
             // Continue to next line
             if (AtEnd()) {
               title_valid = false;
@@ -6051,7 +5815,6 @@ class BlockParser {
             i = 0;
             Advance();
           }
-        title_done:;
         }  // close else block for whitespace check
       } else if (!rest.empty()) {
         // Non-whitespace after destination with no title
@@ -6082,7 +5845,7 @@ class BlockParser {
       }
 
       // Only add if not already defined (first definition wins)
-      if (refs.find(normalized) == refs.end()) {
+      if (!refs.contains(normalized)) {
         refs.emplace(std::move(normalized),
                      std::pair{detail::EncodeUrl(destination), title});
       }
@@ -6093,7 +5856,8 @@ class BlockParser {
     line_idx_ = 0;
   }
 
-  void ParseBlocks(std::pmr::vector<BlockNode>& blocks) {
+  void ParseBlocks(std::vector<BlockNode>& blocks, Document& doc,
+                   size_t& nested_bytes, size_t nested_budget) {
     while (!AtEnd()) {
       std::string_view line = CurrentLine();
 
@@ -6121,17 +5885,17 @@ class BlockParser {
         continue;
       }
 
-      if (TryParseHtmlBlock(blocks)) {
+      if (TryParseHtmlBlock(blocks, doc, nested_bytes, nested_budget)) {
         RecordLastTopBlock(blocks, iter_start_line);
         continue;
       }
 
-      if (TryParseBlockQuote(blocks)) {
+      if (TryParseBlockQuote(blocks, doc, nested_bytes, nested_budget)) {
         RecordLastTopBlock(blocks, iter_start_line);
         continue;
       }
 
-      if (TryParseList(blocks)) {
+      if (TryParseList(blocks, doc, nested_bytes, nested_budget)) {
         RecordLastTopBlock(blocks, iter_start_line);
         continue;
       }
@@ -6162,8 +5926,9 @@ class BlockParser {
 
     // Find closing bracket (handling escapes, may span multiple lines)
     size_t start_line = line_idx_;
-    std::pmr::string label_raw;
-    std::string_view rest;
+    std::string label_raw;
+    // (Owning: see ExtractLinkReferences.)
+    std::string rest;
     bool found_close = false;
 
     // First check if closing bracket is on the same line
@@ -6171,13 +5936,13 @@ class BlockParser {
     if (close_bracket != std::string_view::npos &&
         close_bracket + 1 < trimmed.size() &&
         trimmed[close_bracket + 1] == ':') {
-      label_raw = std::pmr::string(trimmed.substr(1, close_bracket - 1));
-      rest = detail::TrimLeft(trimmed.substr(close_bracket + 2));
+      label_raw = std::string(trimmed.substr(1, close_bracket - 1));
+      rest.assign(detail::TrimLeft(trimmed.substr(close_bracket + 2)));
       found_close = true;
       Advance();
     } else {
       // Try multi-line label
-      label_raw = std::pmr::string(trimmed.substr(1));
+      label_raw = std::string(trimmed.substr(1));
       Advance();
 
       int lines_collected = 0;
@@ -6198,8 +5963,8 @@ class BlockParser {
           }
           if (valid) {
             label_raw += '\n';
-            label_raw += std::pmr::string(next_trimmed.substr(0, colon_pos));
-            rest = detail::TrimLeft(next_trimmed.substr(colon_pos + 2));
+            label_raw += std::string(next_trimmed.substr(0, colon_pos));
+            rest.assign(detail::TrimLeft(next_trimmed.substr(colon_pos + 2)));
             found_close = true;
             Advance();
             break;
@@ -6211,7 +5976,7 @@ class BlockParser {
         }
 
         label_raw += '\n';
-        label_raw += std::pmr::string(next_trimmed);
+        label_raw += std::string(next_trimmed);
         Advance();
         ++lines_collected;
       }
@@ -6228,7 +5993,7 @@ class BlockParser {
       return false;
     }
 
-    std::pmr::string normalized = detail::NormalizeLinkLabel(label_raw);
+    std::string normalized = detail::NormalizeLinkLabel(label_raw);
     if (normalized.empty()) [[unlikely]] {
       line_idx_ = start_line;
       return false;
@@ -6245,7 +6010,7 @@ class BlockParser {
         line_idx_ = start_line;
         return false;
       }
-      rest = detail::TrimLeft(next_line);
+      rest.assign(detail::TrimLeft(next_line));
       Advance();
     }
 
@@ -6258,7 +6023,7 @@ class BlockParser {
     auto rest_after_dest = rest.substr(dest_len);
     bool has_whitespace_before_title =
         rest_after_dest.size() != detail::TrimLeft(rest_after_dest).size();
-    rest = detail::TrimLeft(rest_after_dest);
+    rest.assign(detail::TrimLeft(rest_after_dest));
 
     // Parse optional title (may be on next line)
     bool title_valid = true;
@@ -6289,20 +6054,26 @@ class BlockParser {
         char close_char = (open_char == '(') ? ')' : open_char;
         size_t i = 1;
 
-        while (title_valid) {
+        // (A flag rather than goto/label: Safe C++ accepts only the
+        // constructs it can check.)
+        bool title_done = false;
+        while (title_valid && !title_done) {
           while (i < rest.size()) {
             if (rest[i] == '\\' && i + 1 < rest.size()) {
               i += 2;
             } else if (rest[i] == close_char) {
-              auto after = detail::TrimLeft(rest.substr(i + 1));
+              std::string_view after =
+                    detail::TrimLeft(std::string_view(rest).substr(i + 1));
               if (!after.empty()) {
                 title_valid = false;
               }
-              goto skip_title_done;
+              title_done = true;
+              break;
             } else {
               ++i;
             }
           }
+          if (title_done) break;
           if (AtEnd()) {
             title_valid = false;
             break;
@@ -6316,7 +6087,6 @@ class BlockParser {
           i = 0;
           Advance();
         }
-      skip_title_done:;
       }  // close else block for whitespace check
     } else if (!rest.empty()) {
       title_valid = false;
@@ -6334,7 +6104,7 @@ class BlockParser {
     return true;
   }
 
-  bool TryParseThematicBreak(std::pmr::vector<BlockNode>& blocks) {
+  bool TryParseThematicBreak(std::vector<BlockNode>& blocks) {
     std::string_view line = CurrentLine();
     int indent = detail::CountIndent(line);
     if (indent >= 4) [[unlikely]]
@@ -6372,7 +6142,7 @@ class BlockParser {
     return false;
   }
 
-  bool TryParseAtxHeading(std::pmr::vector<BlockNode>& blocks) {
+  bool TryParseAtxHeading(std::vector<BlockNode>& blocks) {
     std::string_view line = CurrentLine();
     int indent = detail::CountIndent(line);
     if (indent >= 4) [[unlikely]]
@@ -6419,7 +6189,7 @@ class BlockParser {
                                                : rest.substr(0, end + 1);
       }
     }
-    std::pmr::string content(rest);
+    std::string content(rest);
 
     Advance();
 
@@ -6427,7 +6197,7 @@ class BlockParser {
     return true;
   }
 
-  bool TryParseFencedCodeBlock(std::pmr::vector<BlockNode>& blocks) {
+  bool TryParseFencedCodeBlock(std::vector<BlockNode>& blocks) {
     std::string_view line = CurrentLine();
     int indent = detail::CountIndent(line);
     if (indent >= 4) [[unlikely]]
@@ -6451,7 +6221,7 @@ class BlockParser {
       return false;
 
     // Check for backtick in info string (not allowed for backtick fences)
-    std::pmr::string info_string(detail::Trim(trimmed.substr(fence_length)));
+    std::string info_string(detail::Trim(trimmed.substr(fence_length)));
     if (fence_char == '`' && info_string.find('`') != std::string::npos)
         [[unlikely]] {
       return false;
@@ -6462,10 +6232,12 @@ class BlockParser {
     Advance();
 
     // Collect code content
-    std::pmr::string content;
+    std::string content;
     bool found_closing = false;
     while (!AtEnd()) {
-      std::string_view code_line = CurrentLine();
+      // (Owning: Advance() below is a member call, and Safe C++ refuses a
+      // borrow of the line buffer live across it.)
+      std::string code_line{CurrentLine()};
 
       // Check for closing fence - must be indented < 4 spaces
       int close_indent = detail::CountIndent(code_line);
@@ -6520,8 +6292,9 @@ class BlockParser {
   // Unlike other type-6 HTML blocks, blank lines do not terminate the block:
   // lines are consumed until a line beginning with the closing </details> tag
   // (case-insensitive) or end of input. Emits a single DetailsBlock.
-  bool TryParseDetailsBlock(std::pmr::vector<BlockNode>& blocks) {
-    std::pmr::string raw;
+  bool TryParseDetailsBlock(std::vector<BlockNode>& blocks, Document& doc,
+                       size_t& nested_bytes, size_t nested_budget) {
+    std::string raw;
     bool closed = false;
     while (!AtEnd()) {
       std::string_view line = CurrentLine();
@@ -6549,14 +6322,14 @@ class BlockParser {
     if (!raw.empty() && raw.back() == '\n') raw.pop_back();
 
     // Attributes of the opening <details ...> tag (up to its first '>').
-    std::pmr::vector<std::pair<std::pmr::string, std::pmr::string>> attributes;
+    std::vector<std::pair<std::string, std::string>> attributes;
     size_t details_tag_end = raw.find('>');
     if (details_tag_end != std::string_view::npos)
       attributes = detail::ParseTagAttributes(
-          std::string_view(raw.data(), details_tag_end + 1));
+          raw.substr(0, details_tag_end + 1));
 
     // Locate the optional <summary> ... </summary> child.
-    std::pmr::string summary_raw;
+    std::string summary_raw;
     size_t content_start = 0;
     size_t summary_open = detail::FindInsensitive(raw, "<summary");
     if (summary_open != std::string_view::npos) {
@@ -6568,7 +6341,7 @@ class BlockParser {
           // Absolute range of the summary text: after the '>' of the opening
           // <summary ...> tag up to the start of the closing </summary> tag.
           summary_raw.assign(raw.substr(tag_end + 1, summary_close - 1));
-          summary_raw = std::pmr::string(detail::Trim(summary_raw));
+          summary_raw = std::string(detail::Trim(summary_raw));
           content_start = tag_end + summary_close +
                           std::string_view("</summary>").size();
         }
@@ -6591,29 +6364,21 @@ class BlockParser {
 
     // Parse the optional <summary> content as regular markdown so its block
     // structure (headings, emphasis, ...) is preserved, like the section body.
-    std::pmr::vector<BlockNodeId> summary;
+    std::vector<BlockNode> summary;
     if (!summary_raw.empty()) {
-      std::pmr::vector<BlockNode> summary_blocks;
-      ParseNestedInto(summary_raw, summary_blocks);
-      for (auto& node : summary_blocks) {
-        summary.push_back(doc_->AddBlock(std::move(node)));
-      }
+      ParseNestedInto(std::move(summary_raw), summary, doc, nested_bytes, nested_budget);
     }
 
-    std::pmr::string content;
+    std::string content;
     if (content_start < raw.size()) {
       content.assign(raw.substr(content_start));
     }
 
     // Parse the section body as regular markdown so its block structure
     // (paragraphs, code blocks, lists, ...) is preserved.
-    std::pmr::vector<BlockNodeId> children;
+    std::vector<BlockNode> children;
     if (!content.empty()) {
-      std::pmr::vector<BlockNode> body_blocks;
-      ParseNestedInto(content, body_blocks);
-      for (auto& node : body_blocks) {
-        children.push_back(doc_->AddBlock(std::move(node)));
-      }
+      ParseNestedInto(std::move(content), children, doc, nested_bytes, nested_budget);
     }
 
     blocks.emplace_back(std::in_place_type<DetailsBlock>, std::move(summary),
@@ -6621,7 +6386,8 @@ class BlockParser {
     return true;
   }
 
-  bool TryParseHtmlBlock(std::pmr::vector<BlockNode>& blocks) {
+  bool TryParseHtmlBlock(std::vector<BlockNode>& blocks, Document& doc,
+                       size_t& nested_bytes, size_t nested_budget) {
     std::string_view line = CurrentLine();
     int indent = detail::CountIndent(line);
     if (indent >= 4) [[unlikely]]
@@ -6631,7 +6397,11 @@ class BlockParser {
     if (trimmed.empty() || trimmed[0] != '<') [[unlikely]]
       return false;
 
-    auto [block_type, end_condition_sv] = detail::ClassifyHtmlBlock(trimmed);
+    auto html_block = detail::ClassifyHtmlBlock(trimmed);
+    int block_type = html_block.Type();
+    // (An owning string: Safe C++ refuses a view of the local `html_block`
+    // across Advance(). End conditions are <= 10 chars, so this stays in SSO.)
+    std::string end_condition_sv{html_block.EndCondition()};
     if (block_type == 0) [[unlikely]]
       return false;
 
@@ -6639,21 +6409,24 @@ class BlockParser {
     // line and emit a structured DetailsBlock instead of a raw HtmlBlock.
     if (block_type == 6 &&
         detail::StartsWithInsensitive(trimmed, "<details")) {
-      return TryParseDetailsBlock(blocks);
+      return TryParseDetailsBlock(blocks, doc, nested_bytes, nested_budget);
     }
 
     // Collect HTML block content
-    std::pmr::string content;
+    std::string content;
     bool end_condition_found = false;
 
     while (!AtEnd()) {
+      // (Owning: `html_line` is last used before Advance(), so no borrow is
+      // live across the member call.)
       std::string_view html_line = CurrentLine();
-      content += html_line;
+      content.append(html_line);
       content += '\n';
 
       // Check for end condition using case-insensitive search (no temp string)
-      if (block_type <= 5 &&
-          detail::StringContainsInsensitive(html_line, end_condition_sv)) {
+      bool end_found = block_type <= 5 &&
+          detail::StringContainsInsensitive(html_line, end_condition_sv);
+      if (end_found) {
         end_condition_found = true;
         Advance();
         break;
@@ -6674,7 +6447,8 @@ class BlockParser {
     return true;
   }
 
-  bool TryParseBlockQuote(std::pmr::vector<BlockNode>& blocks) {
+  bool TryParseBlockQuote(std::vector<BlockNode>& blocks, Document& doc,
+                       size_t& nested_bytes, size_t nested_budget) {
     std::string_view line = CurrentLine();
     int indent = detail::CountIndent(line);
     if (indent >= 4) [[unlikely]]
@@ -6685,7 +6459,7 @@ class BlockParser {
       return false;
 
     // Build a single contiguous buffer for nested content
-    std::pmr::string nested_buf(Scratch());
+    std::string nested_buf;
     // Reserve a reasonable amount to reduce reallocations
     nested_buf.reserve(256);
 
@@ -6708,8 +6482,7 @@ class BlockParser {
         // stays valid for them.
         size_t content_start = nested_buf.size();
         detail::AppendBlockQuoteContent(bq_line, nested_buf);
-        std::string_view inner(nested_buf.data() + content_start,
-                               nested_buf.size() - content_start);
+        std::string_view inner{std::string_view(nested_buf).substr(content_start)};
 
         // Track if this line is blank inside the blockquote
         auto inner_trimmed = detail::TrimLeft(inner);
@@ -6815,10 +6588,10 @@ class BlockParser {
           // Mark lazy continuation with special prefix to prevent setext
           // heading (but don't add if already marked)
           if (!bq_trimmed.empty() && bq_trimmed[0] == '\x01') {
-            nested_buf.append(bq_trimmed.data(), bq_trimmed.size());
+            nested_buf.append(bq_trimmed);
           } else {
             nested_buf += '\x01';
-            nested_buf.append(bq_trimmed.data(), bq_trimmed.size());
+            nested_buf.append(bq_trimmed);
           }
           nested_buf += '\n';
           last_line_was_blank = false;
@@ -6837,18 +6610,15 @@ class BlockParser {
     if (nested_buf.empty()) [[unlikely]]
       return false;
 
-    std::pmr::vector<BlockNode> nested_blocks(Scratch());
-    ParseNestedInto(nested_buf, nested_blocks);
+    std::vector<BlockNode> nested_blocks;
+    ParseNestedInto(std::move(nested_buf), nested_blocks, doc, nested_bytes, nested_budget);
 
-    BlockQuote bq;
-    for (auto& node : nested_blocks) {
-      bq.children.push_back(doc_->AddBlock(std::move(node)));
-    }
-    blocks.emplace_back(std::in_place_type<BlockQuote>, std::move(bq.children));
+    blocks.emplace_back(std::in_place_type<BlockQuote>, std::move(nested_blocks));
     return true;
   }
 
-  bool TryParseList(std::pmr::vector<BlockNode>& blocks) {
+  bool TryParseList(std::vector<BlockNode>& blocks, Document& doc,
+                       size_t& nested_bytes, size_t nested_budget) {
     std::string_view line = CurrentLine();
     int indent = detail::CountIndent(line);
     if (indent >= 4) [[unlikely]]
@@ -6999,12 +6769,12 @@ class BlockParser {
 
         ListItem item;
         // Build a single contiguous buffer for item content
-        std::pmr::string item_buf(Scratch());
+        std::string item_buf;
 
         // Get first line content with proper tab handling. Only materialize an
         // expanded copy when the line actually contains a tab; otherwise reuse
         // the original (valid) view to avoid a per-line allocation.
-        std::pmr::string expanded_storage;
+        std::string expanded_storage;
         std::string_view expanded_line;
         if (item_line.find('\t') != std::string_view::npos) {
           expanded_storage = detail::ExpandTabs(item_line);
@@ -7062,7 +6832,9 @@ class BlockParser {
           skip = content_pos;  // Skip to actual content
         }
 
-        std::string_view first_content = expanded_trimmed.substr(skip);
+        // (Owning: first_content outlives the Advance() below, and Safe C++
+        // refuses a borrow of the line buffer live across a member call.)
+        std::string first_content{expanded_trimmed.substr(skip)};
 
         // GFM `tasklist` extension: if the first line of the item begins with a
         // `[ ]`, `[x]` or `[X]` marker followed by a space or tab, it is a task
@@ -7086,8 +6858,13 @@ class BlockParser {
                   first_content[content_after_marker] == '\t')) {
             ++content_after_marker;
           }
-          first_content.remove_prefix(content_after_marker);
+          first_content = first_content.substr(content_after_marker);
         }
+
+        // (Compute first_line_empty before Advance(): first_content borrows
+        // the line buffer, and Advance() is a member call.)
+        bool first_line_empty =
+            first_content.empty() || detail::IsBlankLine(first_content);
 
         item_buf += first_content;
         item_buf += '\n';
@@ -7096,8 +6873,6 @@ class BlockParser {
 
         // Collect continuation lines
         int required_indent = content_start;
-        bool first_line_empty =
-            first_content.empty() || detail::IsBlankLine(first_content);
 
         // Track fenced code blocks to ignore blank lines within them
         bool in_item_fenced_code = false;
@@ -7146,7 +6921,7 @@ class BlockParser {
 
           // Expand tabs for proper indent calculation. Reuse the original view
           // when there is no tab to avoid a per-line allocation.
-          std::pmr::string cont_storage;
+          std::string cont_storage;
           std::string_view expanded_cont;
           if (cont_line.find('\t') != std::string_view::npos) {
             cont_storage = detail::ExpandTabs(cont_line);
@@ -7251,10 +7026,10 @@ class BlockParser {
               // Lazy continuation - mark with \x01 to prevent block parsing
               // (but don't add if already marked)
               if (!cont_trimmed.empty() && cont_trimmed[0] == '\x01') {
-                item_buf.append(cont_trimmed.data(), cont_trimmed.size());
+                item_buf.append(cont_trimmed);
               } else {
                 item_buf += '\x01';
-                item_buf.append(cont_trimmed.data(), cont_trimmed.size());
+                item_buf.append(cont_trimmed);
               }
               item_buf += '\n';
               Advance();
@@ -7270,8 +7045,7 @@ class BlockParser {
             size_t dedented_start = item_buf.size();
             detail::AppendRemoveIndent(expanded_cont, required_indent,
                                        item_buf);
-            std::string_view dedented(item_buf.data() + dedented_start,
-                                      item_buf.size() - dedented_start);
+            std::string_view dedented{std::string_view(item_buf).substr(dedented_start)};
 
             // Track fenced code blocks
             auto dedented_trimmed = detail::TrimLeft(dedented);
@@ -7360,13 +7134,7 @@ class BlockParser {
 
         // Parse item content
         if (!item_buf.empty()) {
-          std::pmr::vector<BlockNode> item_blocks(Scratch());
-          ParseNestedInto(item_buf, item_blocks);
-
-          item.children.reserve(item_blocks.size());
-          for (auto& node : item_blocks) {
-            item.children.push_back(doc_->AddBlock(std::move(node)));
-          }
+          ParseNestedInto(std::move(item_buf), item.children, doc, nested_bytes, nested_budget);
         }
 
         list.items.push_back(std::move(item));
@@ -7388,13 +7156,13 @@ class BlockParser {
     return true;
   }
 
-  bool TryParseIndentedCodeBlock(std::pmr::vector<BlockNode>& blocks) {
+  bool TryParseIndentedCodeBlock(std::vector<BlockNode>& blocks) {
     std::string_view line = CurrentLine();
     int indent = detail::CountIndent(line);
     if (indent < 4) [[unlikely]]
       return false;
 
-    std::pmr::string content;
+    std::string content;
 
     while (!AtEnd()) {
       std::string_view code_line = CurrentLine();
@@ -7432,7 +7200,7 @@ class BlockParser {
     if (content.empty()) [[unlikely]]
       return false;
 
-    blocks.emplace_back(std::in_place_type<CodeBlock>, std::pmr::string{},
+    blocks.emplace_back(std::in_place_type<CodeBlock>, std::string{},
                         std::move(content), false);
     return true;
   }
@@ -7441,51 +7209,52 @@ class BlockParser {
   // line is a matching delimiter row, consume the whole table (header,
   // delimiter and body rows) and fill `out`. Returns false without consuming
   // anything when it is not a table.
-  bool TryBuildTable(std::string_view header_line, Table* out) {
+  std::optional<Table> TryBuildTable(std::string_view header_line) {
     // The header row is the current line at call time; remember it so the
     // Table (which may be pushed after a leading Paragraph) reports its real
     // start line.
     last_table_start_line_ = line_idx_;
-    if (line_idx_ + 1 >= lines_.size()) return false;
+    Table table;
+    if (line_idx_ + 1 >= lines_.size()) return std::nullopt;
     std::string_view next_raw = lines_[line_idx_ + 1];
     std::string_view next_line = detail::TrimLeft(next_raw);
 
     // A setext underline following a one-line paragraph is a heading, not a
     // single-column table.
-    if (detail::IsSetextUnderline(next_raw)) return false;
+    if (detail::IsSetextUnderline(next_raw)) return std::nullopt;
 
     // A delimiter row that looks like a list bullet (e.g. `- | -`) is parsed
     // as a list, not a table (lists take precedence).
     if (next_line.size() >= 2 && next_line[0] == '-' &&
         (next_line[1] == ' ' || next_line[1] == '\t')) {
-      return false;
+      return std::nullopt;
     }
 
     auto header_cells = detail::SplitTableRow(header_line);
-    if (header_cells.empty()) return false;
+    if (header_cells.empty()) return std::nullopt;
 
     auto delim_cells = detail::SplitTableRow(next_line);
     if (delim_cells.empty() || delim_cells.size() != header_cells.size())
-      return false;
+      return std::nullopt;
 
-    std::pmr::vector<TableAlign> aligns;
+    std::vector<TableAlign> aligns;
     aligns.reserve(delim_cells.size());
     for (auto& c : delim_cells) {
       TableAlign a;
-      if (!detail::ClassifyDelimiterCell(c, a)) return false;
+      if (!detail::ClassifyDelimiterCell(c, a)) return std::nullopt;
       aligns.push_back(a);
     }
 
     const int ncols = static_cast<int>(header_cells.size());
-    out->alignments = std::move(aligns);
+    table.alignments = std::move(aligns);
 
     TableRow header_row;
     header_row.is_header = true;
     header_row.cells.reserve(ncols);
     for (int i = 0; i < ncols; ++i) {
-      header_row.cells.emplace_back(std::pmr::string(header_cells[i]));
+      header_row.cells.emplace_back(std::string(header_cells[i]));
     }
-    out->rows.push_back(std::move(header_row));
+    table.rows.push_back(std::move(header_row));
 
     // Consume the header and delimiter lines.
     Advance();
@@ -7507,41 +7276,23 @@ class BlockParser {
       body_row.cells.reserve(ncols);
       for (int i = 0; i < ncols; ++i) {
         if (i < static_cast<int>(body_cells.size())) {
-          body_row.cells.emplace_back(std::pmr::string(body_cells[i]));
+          body_row.cells.emplace_back(std::string(body_cells[i]));
         } else {
-          body_row.cells.emplace_back(std::pmr::string());
+          body_row.cells.emplace_back(std::string());
         }
       }
-      out->rows.push_back(std::move(body_row));
+      table.rows.push_back(std::move(body_row));
       Advance();
     }
 
-    return true;
+    return table;
   }
 
-  // Join `lines` with '\n' into a single string sized up front.
-  static std::pmr::string JoinLines(
-      const std::pmr::vector<std::string_view>& lines,
-      std::pmr::memory_resource* resource) {
-    size_t total = lines.empty() ? 0 : lines.size() - 1;
-    for (std::string_view l : lines) total += l.size();
-    std::pmr::string out(resource);
-    out.reserve(total);
-    for (size_t j = 0; j < lines.size(); ++j) {
-      if (j > 0) out += '\n';
-      out += lines[j];
-    }
-    return out;
-  }
 
-  void ParseParagraph(std::pmr::vector<BlockNode>& blocks) {
-    // Store non-owning views into the LineBuffer (which stays valid for the
-    // duration of this call) instead of copying each line into its own
-    // string. The single join into raw_content at the end is the only copy.
-    // The vector is a member so its capacity is reused across paragraphs
-    // (ParseParagraph never re-enters itself on the same parser).
-    std::pmr::vector<std::string_view>& para_lines = para_lines_;
-    para_lines.clear();
+  void ParseParagraph(std::vector<BlockNode>& blocks) {
+    // Accumulate the paragraph's (trimmed) lines into one '\n'-separated string;
+    // per-line views are last used before Advance(), so no borrow stays live.
+    std::string para_text;
 
     while (!AtEnd()) {
       std::string_view line = CurrentLine();
@@ -7549,11 +7300,11 @@ class BlockParser {
       if (detail::IsBlankLine(line)) break;
 
       int indent = detail::CountIndent(line);
-      auto trimmed = detail::TrimLeft(line);
+      std::string_view trimmed = detail::TrimLeft(line);
 
       // Check for setext heading underline
       // Skip lines marked with \x01 (lazy continuation in blockquotes)
-      if (!para_lines.empty() && indent < 4 && !line.starts_with("\x01")) {
+      if (!para_text.empty() && indent < 4 && !line.starts_with("\x01")) {
         if (!trimmed.empty() && (trimmed[0] == '=' || trimmed[0] == '-')) {
           char underline_char = trimmed[0];
           // Find where underline chars end
@@ -7578,7 +7329,10 @@ class BlockParser {
               Heading heading;
               heading.level = (underline_char == '=') ? 1 : 2;
 
-              SetRawContent(heading.raw_content, para_lines);
+              // para_text carries a trailing '\n' per line; the raw content
+              // is the same text without it.
+              if (!para_text.empty()) para_text.pop_back();
+              heading.raw_content = std::move(para_text);
               blocks.push_back(std::move(heading));
               return;
             }
@@ -7586,8 +7340,9 @@ class BlockParser {
         }
       }
 
-      // Check for block-level interrupts
-      // Skip if line is marked with \x01 (lazy continuation)
+      // Check for block-level interrupts; skip \x01 (lazy continuation) lines.
+      // (A flag rather than goto: Safe C++ accepts only checkable constructs.)
+      bool html_interrupt = false;
       if (indent < 4 && !line.starts_with("\x01")) {
         // ATX heading: must be #, ##, etc. followed by space or end of line
         if (trimmed.starts_with("#")) {
@@ -7618,7 +7373,8 @@ class BlockParser {
             if (fence_char == '~') {
               break;
             }
-            auto info = detail::Trim(trimmed.substr(fence_len));
+            std::string_view info =
+                detail::Trim(std::string_view(trimmed).substr(fence_len));
             if (info.find('`') == std::string_view::npos) {
               break;
             }
@@ -7682,16 +7438,18 @@ class BlockParser {
             if (detail::StartsWithInsensitive(trimmed, tag) &&
                 (trimmed.size() == tag.size() || trimmed[tag.size()] == ' ' ||
                  trimmed[tag.size()] == '>' || trimmed[tag.size()] == '\t')) {
-              goto html_interrupt;
+              html_interrupt = true;
+              break;
             }
           }
           // Type 2-5
           if (trimmed.starts_with("<!--") || trimmed.starts_with("<?") ||
               trimmed.starts_with("<![CDATA[")) {
-            goto html_interrupt;
+            html_interrupt = true;
           }
-          if (detail::StartsWithInsensitive(trimmed, "<!doctype")) {
-            goto html_interrupt;
+          if (!html_interrupt &&
+              detail::StartsWithInsensitive(trimmed, "<!doctype")) {
+            html_interrupt = true;
           }
           // Type 6: block-level tags
           static constexpr std::array type6_tags = {
@@ -7737,121 +7495,140 @@ class BlockParser {
           }
           if (tag_end > tag_start) {
             std::string_view tag_name_sv =
-                trimmed.substr(tag_start, tag_end - tag_start);
+                std::string_view(trimmed).substr(tag_start,
+                                                 tag_end - tag_start);
             for (auto t : type6_tags) {
               if (detail::StartsWithInsensitive(tag_name_sv, t) &&
                   tag_name_sv.size() == t.size()) {
                 if (tag_end >= trimmed.size() || trimmed[tag_end] == ' ' ||
                     trimmed[tag_end] == '>' || trimmed[tag_end] == '\t' ||
                     trimmed[tag_end] == '/') {
-                  goto html_interrupt;
+                  html_interrupt = true;
+                  break;
                 }
               }
             }
           }
         }
-        if (false) {
-        html_interrupt:
+        if (html_interrupt) {
           break;
         }
       }
+
+      // Append the line to the paragraph text first (no view of the line buffer
+      // live across the TryBuildTable call); undone if a table header.
+      size_t para_text_len = para_text.size();
+      if (!trimmed.empty() && trimmed[0] == '\x01') {
+        para_text.append(trimmed.substr(1));
+      } else {
+        para_text.append(trimmed);
+      }
+      para_text += '\n';
 
       // GFM tables: the current (non-blank, non-interrupting) line is a table
       // header if the following line is a matching delimiter row. Any lines
       // collected so far become a separate preceding paragraph.
       if (enable_tables && indent < 4 &&
           (!trimmed.empty() && trimmed[0] != '\x01')) {
-        Table table;
-        if (TryBuildTable(trimmed, &table)) {
-          if (!para_lines.empty()) {
-            Paragraph leading;
-            SetRawContent(leading.raw_content, para_lines);
-            blocks.push_back(std::move(leading));
+        // Cheap pre-filter: delimiter rows always contain '-' (every GFM
+        // cell needs one), avoiding the header copy on non-table lines.
+        bool maybe_delimiter = false;
+        if (line_idx_ + 1 < lines_.size()) {
+          std::string_view next_line =
+              detail::TrimLeft(lines_[line_idx_ + 1]);
+          maybe_delimiter = next_line.find('-') != std::string_view::npos;
+        }
+        if (maybe_delimiter) {
+          std::string header_copy{trimmed.substr(
+              (!trimmed.empty() && trimmed[0] == '\x01') ? 1 : 0)};
+          auto table = TryBuildTable(header_copy);
+          if (table) {
+            para_text.resize(para_text_len);  // undo the append
+            if (!para_text.empty()) {
+              Paragraph leading;
+              para_text.pop_back();  // drop the trailing '\n'
+              leading.raw_content = std::move(para_text);
+              blocks.push_back(std::move(leading));
+            }
+            blocks.push_back(std::move(*table));
+            return;
           }
-          blocks.push_back(std::move(table));
-          return;
         }
       }
 
-      // Strip \x01 marker used for lazy continuation lines
-      if (!trimmed.empty() && trimmed[0] == '\x01') {
-        para_lines.push_back(trimmed.substr(1));
-      } else {
-        para_lines.push_back(trimmed);
-      }
       Advance();
     }
 
     Paragraph para;
-    SetRawContent(para.raw_content, para_lines);
+    if (!para_text.empty()) para_text.pop_back();  // drop the trailing '\n'
+    para.raw_content = std::move(para_text);
     blocks.push_back(std::move(para));
   }
 
-  void ParseInlines(std::pmr::vector<BlockNode>& blocks, InlineParser& parser) {
+  // Parse the inline content of every block in `blocks` (recursively); a fresh
+  // InlineParser per text, with the shared scratch state reused.
+  void ParseInlines(std::vector<BlockNode>& blocks, Document& doc,
+                    InlineState& state) {
     for (auto& block : blocks) {
-      std::visit(
-          [&parser, this](auto&& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Paragraph>) {
-              node.children =
-                  parser.Parse(StableText(node.raw_content, parser));
-            } else if constexpr (std::is_same_v<T, Heading>) {
-              node.children =
-                  parser.Parse(StableText(node.raw_content, parser));
-            } else if constexpr (std::is_same_v<T, DetailsBlock>) {
-              ParseInlines(node.summary, parser);
-              ParseInlines(node.children, parser);
-            } else if constexpr (std::is_same_v<T, BlockQuote>) {
-              ParseInlines(node.children, parser);
-            } else if constexpr (std::is_same_v<T, List>) {
-              for (auto& item : node.items) {
-                ParseInlines(item.children, parser);
-              }
-            } else if constexpr (std::is_same_v<T, Table>) {
-              for (auto& row : node.rows) {
-                for (auto& cell : row.cells) {
-                  cell.children =
-                      parser.Parse(StableText(cell.raw_content, parser));
-                }
-              }
-            }
-          },
-          block);
+      ParseInlinesBlock(block, doc, state);
     }
   }
 
-  void ParseInlines(const std::pmr::vector<BlockNodeId>& block_ids,
-                    InlineParser& parser) {
-    for (BlockNodeId id : block_ids) {
-      auto& block = doc_->block_nodes[id];
-      std::visit(
-          [&parser, this](auto&& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Paragraph>) {
-              node.children =
-                  parser.Parse(StableText(node.raw_content, parser));
-            } else if constexpr (std::is_same_v<T, Heading>) {
-              node.children =
-                  parser.Parse(StableText(node.raw_content, parser));
-            } else if constexpr (std::is_same_v<T, DetailsBlock>) {
-              ParseInlines(node.summary, parser);
-              ParseInlines(node.children, parser);
-            } else if constexpr (std::is_same_v<T, BlockQuote>) {
-              ParseInlines(node.children, parser);
-            } else if constexpr (std::is_same_v<T, List>) {
-              for (auto& item : node.items) {
-                ParseInlines(item.children, parser);
-              }
-            } else if constexpr (std::is_same_v<T, Table>) {
-              for (auto& row : node.rows) {
-                for (auto& cell : row.cells) {
-                  cell.children =
-                      parser.Parse(StableText(cell.raw_content, parser));
-                }
-              }
-            }
-          },
-          block);
+  void ParseInlinesBlock(BlockNode& block, Document& doc,
+                         InlineState& state) {
+    // (Every use re-extracts the node with std::get: the parser calls below
+    // may move what `block` holds, so no reference or iterator survives.)
+    if (std::holds_alternative<Paragraph>(block)) {
+      std::string text =
+          StableText(std::get<Paragraph>(block).raw_content);
+      InlineParser parser(text, doc.link_references, doc.inline_nodes, state);
+      parser.enable_autolink = enable_autolink;
+      parser.enable_strikethrough = enable_strikethrough;
+      parser.enable_latex_math = enable_latex_math;
+      std::vector<InlineNodeId> children = parser.Parse();
+      std::get<Paragraph>(block).children = std::move(children);
+    } else if (std::holds_alternative<Heading>(block)) {
+      std::string text =
+          StableText(std::get<Heading>(block).raw_content);
+      InlineParser parser(text, doc.link_references, doc.inline_nodes, state);
+      parser.enable_autolink = enable_autolink;
+      parser.enable_strikethrough = enable_strikethrough;
+      parser.enable_latex_math = enable_latex_math;
+      std::vector<InlineNodeId> children = parser.Parse();
+      std::get<Heading>(block).children = std::move(children);
+    } else if (std::holds_alternative<DetailsBlock>(block)) {
+      ParseInlines(std::get<DetailsBlock>(block).summary, doc, state);
+      ParseInlines(std::get<DetailsBlock>(block).children, doc, state);
+    } else if (std::holds_alternative<BlockQuote>(block)) {
+      ParseInlines(std::get<BlockQuote>(block).children, doc, state);
+    } else if (std::holds_alternative<List>(block)) {
+      for (size_t i = 0; i < std::get<List>(block).items.size(); ++i) {
+        ParseInlines(std::get<List>(block).items[i].children, doc, state);
+      }
+    } else if (std::holds_alternative<Table>(block)) {
+      // Collect all cell texts first, then parse and assign.
+      std::vector<std::string> texts;
+      std::vector<std::pair<size_t, size_t>> positions;
+      for (size_t r = 0; r < std::get<Table>(block).rows.size(); ++r) {
+        for (size_t c = 0;
+             c < std::get<Table>(block).rows[r].cells.size(); ++c) {
+          texts.push_back(StableText(
+              std::get<Table>(block).rows[r].cells[c].raw_content));
+          positions.emplace_back(r, c);
+        }
+      }
+      for (size_t i = 0; i < positions.size(); ++i) {
+        auto [r, c] = positions[i];
+        std::string text = std::move(texts[i]);
+        InlineParser parser(text, doc.link_references, doc.inline_nodes,
+                            state);
+        parser.enable_autolink = enable_autolink;
+        parser.enable_strikethrough = enable_strikethrough;
+        parser.enable_latex_math = enable_latex_math;
+        std::vector<InlineNodeId> children = parser.Parse();
+        std::get<Table>(block).rows[r].cells[c].children =
+            std::move(children);
+      }
     }
   }
 };
@@ -7887,82 +7664,105 @@ class HtmlRenderer {
   // link/image destinations.
   bool safe = false;
 
-  std::pmr::string Render(const Document& doc) {
-    doc_ = &doc;
-    std::pmr::string result;
+  std::string Render(const Document& doc) {
+    std::string result;
     // Pre-allocate from the inline text size plus markup per block, so the
     // output rarely has to grow (each growth step copies everything so far).
     size_t text_size = 0;
-    for (const auto& s : doc.string_storage) text_size += s.size();
-    size_t block_count = doc.children.size() + doc.block_nodes.size();
+    for (const auto& node : doc.inline_nodes) {
+      if (std::holds_alternative<Text>(node)) {
+        text_size += std::get<Text>(node).content.size();
+      } else if (std::holds_alternative<HtmlInline>(node)) {
+        text_size += std::get<HtmlInline>(node).content.size();
+      } else if (std::holds_alternative<Code>(node)) {
+        text_size += std::get<Code>(node).content.size();
+      } else if (std::holds_alternative<Math>(node)) {
+        text_size += std::get<Math>(node).content.size();
+      }
+    }
+    size_t block_count = doc.children.size();
     size_t estimate = text_size + text_size / 8 + block_count * 16 + 256;
     size_t legacy_estimate = doc.children.size() * 100 + 256;
     result.reserve(estimate > legacy_estimate ? estimate : legacy_estimate);
-    RenderBlocks(doc.children, result, false);
+    RenderBlocks(doc.children, doc, result, false);
     return result;
   }
 
  private:
-  const Document* doc_ = nullptr;
-  void RenderBlocks(const std::pmr::vector<BlockNode>& blocks,
-                    std::pmr::string& out, bool in_tight_list) {
+  // (The Document is threaded through as a parameter: Safe C++ refuses a
+  // pointer field, and the render methods only read it.)
+  void RenderBlocks(const std::vector<BlockNode>& blocks,
+                    const Document& doc, std::string& out,
+                    bool in_tight_list) {
     for (size_t i = 0; i < blocks.size(); ++i) {
-      std::visit(
-          [this, &out, in_tight_list](auto&& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Paragraph>) {
-              RenderParagraph(node, out, in_tight_list);
-            } else if constexpr (std::is_same_v<T, Heading>) {
-              RenderHeading(node, out);
-            } else if constexpr (std::is_same_v<T, ThematicBreak>) {
-              out += "<hr />\n";
-            } else if constexpr (std::is_same_v<T, CodeBlock>) {
-              RenderCodeBlock(node, out);
-            } else if constexpr (std::is_same_v<T, DetailsBlock>) {
-              RenderDetailsBlock(node, out);
-            } else if constexpr (std::is_same_v<T, HtmlBlock>) {
-              RenderHtmlBlock(node, out);
-            } else if constexpr (std::is_same_v<T, BlockQuote>) {
-              RenderBlockQuote(node, out);
-            } else if constexpr (std::is_same_v<T, List>) {
-              RenderList(node, out);
-            } else if constexpr (std::is_same_v<T, ListItem>) {
-              // Handled by RenderList
-            } else if constexpr (std::is_same_v<T, Table>) {
-              RenderTable(node, out);
-            }
-          },
-          blocks[i]);
+      RenderOneBlock(blocks[i], doc, out, in_tight_list);
     }
   }
 
-  void RenderParagraph(const Paragraph& para, std::pmr::string& out,
-                       bool in_tight_list) {
+  // Render a single block. (An if/else chain rather than std::visit: Safe C++
+  // refuses a lambda capturing `this` in a non-const method.)
+  void RenderOneBlock(const BlockNode& block, const Document& doc,
+                      std::string& out, bool in_tight_list) {
+    if (std::holds_alternative<Paragraph>(block)) {
+      RenderParagraph(std::get<Paragraph>(block), doc, out, in_tight_list);
+    } else if (std::holds_alternative<Heading>(block)) {
+      RenderHeading(std::get<Heading>(block), doc, out);
+    } else if (std::holds_alternative<ThematicBreak>(block)) {
+      out += "<hr />\n";
+    } else if (std::holds_alternative<CodeBlock>(block)) {
+      RenderCodeBlock(std::get<CodeBlock>(block), out);
+    } else if (std::holds_alternative<DetailsBlock>(block)) {
+      RenderDetailsBlock(std::get<DetailsBlock>(block), doc, out);
+    } else if (std::holds_alternative<HtmlBlock>(block)) {
+      RenderHtmlBlock(std::get<HtmlBlock>(block), out);
+    } else if (std::holds_alternative<BlockQuote>(block)) {
+      RenderBlockQuote(std::get<BlockQuote>(block), doc, out);
+    } else if (std::holds_alternative<List>(block)) {
+      RenderList(std::get<List>(block), doc, out);
+    } else if (std::holds_alternative<Table>(block)) {
+      RenderTable(std::get<Table>(block), doc, out);
+    }
+  }
+
+  void RenderParagraph(const Paragraph& para, const Document& doc,
+                       std::string& out, bool in_tight_list) {
     if (in_tight_list) {
-      RenderInlines(para.children, out);
+      RenderInlines(para.children, doc, out);
       out += '\n';
     } else {
       out += "<p>";
-      RenderInlines(para.children, out);
+      RenderInlines(para.children, doc, out);
       out += "</p>\n";
     }
   }
 
-  void RenderHeading(const Heading& heading, std::pmr::string& out) {
-    // Precomputed heading tags for levels 1-6 (avoids std::to_string)
-    static constexpr const char* kOpenTags[] = {"",     "<h1>", "<h2>", "<h3>",
-                                                "<h4>", "<h5>", "<h6>"};
-    static constexpr const char* kCloseTags[] = {
-        "", "</h1>\n", "</h2>\n", "</h3>\n", "</h4>\n", "</h5>\n", "</h6>\n"};
+  void RenderHeading(const Heading& heading, const Document& doc,
+                     std::string& out) {
+    // (std::string literals rather than a const char* table: Safe C++ refuses
+    // indexing a C array, even a const one.)
     int level = heading.level;
     if (level >= 1 && level <= 6) {
-      out += kOpenTags[level];
-      RenderInlines(heading.children, out);
-      out += kCloseTags[level];
+      switch (level) {
+        case 1: out += "<h1>"; break;
+        case 2: out += "<h2>"; break;
+        case 3: out += "<h3>"; break;
+        case 4: out += "<h4>"; break;
+        case 5: out += "<h5>"; break;
+        case 6: out += "<h6>"; break;
+      }
+      RenderInlines(heading.children, doc, out);
+      switch (level) {
+        case 1: out += "</h1>\n"; break;
+        case 2: out += "</h2>\n"; break;
+        case 3: out += "</h3>\n"; break;
+        case 4: out += "</h4>\n"; break;
+        case 5: out += "</h5>\n"; break;
+        case 6: out += "</h6>\n"; break;
+      }
     }
   }
 
-  void RenderCodeBlock(const CodeBlock& block, std::pmr::string& out) {
+  void RenderCodeBlock(const CodeBlock& block, std::string& out) {
     if (!block.info_string.empty()) {
       size_t end = block.info_string.find_first_of(" \t");
       std::string_view lang =
@@ -7983,7 +7783,7 @@ class HtmlRenderer {
     out += "</code></pre>\n";
   }
 
-  void RenderHtmlBlock(const HtmlBlock& block, std::pmr::string& out) {
+  void RenderHtmlBlock(const HtmlBlock& block, std::string& out) {
     if (safe) {
       out += "<!-- raw HTML omitted -->\n";
     } else if (enable_tagfilter) {
@@ -7993,47 +7793,15 @@ class HtmlRenderer {
     }
   }
 
-  void RenderBlockQuote(const BlockQuote& bq, std::pmr::string& out) {
+  void RenderBlockQuote(const BlockQuote& bq, const Document& doc,
+                        std::string& out) {
     out += "<blockquote>\n";
-    RenderBlockIds(bq.children, out, false);
+    RenderBlocks(bq.children, doc, out, false);
     out += "</blockquote>\n";
   }
 
-  // Render blocks from a vector of BlockNodeIds
-  void RenderBlockIds(const std::pmr::vector<BlockNodeId>& block_ids,
-                      std::pmr::string& out, bool in_tight_list) {
-    for (BlockNodeId id : block_ids) {
-      const auto& block = doc_->block_nodes[id];
-      std::visit(
-          [this, &out, in_tight_list](auto&& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Paragraph>) {
-              RenderParagraph(node, out, in_tight_list);
-            } else if constexpr (std::is_same_v<T, Heading>) {
-              RenderHeading(node, out);
-            } else if constexpr (std::is_same_v<T, ThematicBreak>) {
-              out += "<hr />\n";
-            } else if constexpr (std::is_same_v<T, CodeBlock>) {
-              RenderCodeBlock(node, out);
-            } else if constexpr (std::is_same_v<T, DetailsBlock>) {
-              RenderDetailsBlock(node, out);
-            } else if constexpr (std::is_same_v<T, HtmlBlock>) {
-              RenderHtmlBlock(node, out);
-            } else if constexpr (std::is_same_v<T, BlockQuote>) {
-              RenderBlockQuote(node, out);
-            } else if constexpr (std::is_same_v<T, List>) {
-              RenderList(node, out);
-            } else if constexpr (std::is_same_v<T, ListItem>) {
-              // Handled by RenderList
-            } else if constexpr (std::is_same_v<T, Table>) {
-              RenderTable(node, out);
-            }
-          },
-          block);
-    }
-  }
-
-  void RenderDetailsBlock(const DetailsBlock& block, std::pmr::string& out) {
+  void RenderDetailsBlock(const DetailsBlock& block, const Document& doc,
+                          std::string& out) {
     out += "<details";
     for (const auto& [name, value] : block.attributes) {
       // The attributes come from raw HTML: safe mode keeps only `open`.
@@ -8056,21 +7824,19 @@ class HtmlRenderer {
       }
     }
     out += "><summary>";
-    RenderBlockIds(block.summary, out, /*in_tight_list=*/false);
+    RenderBlocks(block.summary, doc, out, /*in_tight_list=*/false);
     out += "</summary>";
-    RenderBlockIds(block.children, out, /*in_tight_list=*/false);
+    RenderBlocks(block.children, doc, out, /*in_tight_list=*/false);
     out += "</details>\n";
   }
 
-  void RenderList(const List& list, std::pmr::string& out) {
+  void RenderList(const List& list, const Document& doc, std::string& out) {
     if (list.is_ordered) {
       if (list.start == 1) {
         out += "<ol>\n";
       } else {
         out += "<ol start=\"";
-        char buf[12];
-        auto [ptr, ec] = std::to_chars(buf, buf + 12, list.start);
-        out.append(buf, ptr - buf);
+        out += std::to_string(list.start);
         out += "\">\n";
       }
     } else {
@@ -8088,24 +7854,23 @@ class HtmlRenderer {
       }
 
       if (list.is_tight && item.children.size() == 1) {
-        // Look up the first block by ID
-        const auto& first_block = doc_->block_nodes[item.children[0]];
+        const BlockNode& first_block = item.children[0];
         if (std::holds_alternative<Paragraph>(first_block)) {
           // Tight list with single paragraph - render without <p> tags
           const auto& para = std::get<Paragraph>(first_block);
-          RenderInlines(para.children, out);
+          RenderInlines(para.children, doc, out);
         } else {
           out += '\n';
-          RenderBlockIds(item.children, out, true);
+          RenderBlocks(item.children, doc, out, true);
         }
       } else if (list.is_tight) {
         // Tight list with multiple blocks
         out += '\n';
-        RenderBlockIds(item.children, out, true);
+        RenderBlocks(item.children, doc, out, true);
       } else {
         // Loose list
         out += '\n';
-        RenderBlockIds(item.children, out, false);
+        RenderBlocks(item.children, doc, out, false);
       }
 
       out += "</li>\n";
@@ -8118,7 +7883,8 @@ class HtmlRenderer {
     }
   }
 
-  void RenderTable(const Table& table, std::pmr::string& out) {
+  void RenderTable(const Table& table, const Document& doc,
+                   std::string& out) {
     out += "<table>\n";
 
     // Header row wrapped in <thead>. (The parser always produces one; guard
@@ -8131,8 +7897,8 @@ class HtmlRenderer {
     const TableRow& header = table.rows.front();
     out += "<tr>\n";
     for (size_t i = 0; i < header.cells.size(); ++i) {
-      RenderTableCell(header.cells[i], i, table.alignments, /*is_header=*/true,
-                      out);
+      RenderTableCell(header.cells[i], i, table.alignments, doc,
+                      /*is_header=*/true, out);
     }
     out += "</tr>\n</thead>\n";
 
@@ -8143,7 +7909,7 @@ class HtmlRenderer {
         const TableRow& row = table.rows[r];
         out += "<tr>\n";
         for (size_t i = 0; i < row.cells.size(); ++i) {
-          RenderTableCell(row.cells[i], i, table.alignments,
+          RenderTableCell(row.cells[i], i, table.alignments, doc,
                           /*is_header=*/false, out);
         }
         out += "</tr>\n";
@@ -8155,8 +7921,8 @@ class HtmlRenderer {
   }
 
   void RenderTableCell(const TableCell& cell, size_t col,
-                       const std::pmr::vector<TableAlign>& alignments,
-                       bool is_header, std::pmr::string& out) {
+                       const std::vector<TableAlign>& alignments,
+                       const Document& doc, bool is_header, std::string& out) {
     out += is_header ? "<th" : "<td";
     if (col < alignments.size()) {
       switch (alignments[col]) {
@@ -8174,92 +7940,93 @@ class HtmlRenderer {
       }
     }
     out += '>';
-    RenderInlines(cell.children, out);
+    RenderInlines(cell.children, doc, out);
     out += is_header ? "</th>\n" : "</td>\n";
   }
 
-  void RenderInlines(const std::pmr::vector<InlineNodeId>& node_ids,
-                     std::pmr::string& out) {
+  void RenderInlines(const std::vector<InlineNodeId>& node_ids,
+                     const Document& doc, std::string& out) {
     for (InlineNodeId id : node_ids) {
-      const auto& node = doc_->inline_nodes[id];
-      std::visit(
-          [this, &out](auto&& n) {
-            using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, Text>) {
-              detail::EscapeHtmlTo(n.content, out);
-            } else if constexpr (std::is_same_v<T, SoftBreak>) {
-              out += '\n';
-            } else if constexpr (std::is_same_v<T, HardBreak>) {
-              out += "<br />\n";
-            } else if constexpr (std::is_same_v<T, Code>) {
-              out += "<code>";
-              detail::EscapeHtmlTo(n.content, out);
-              out += "</code>";
-            } else if constexpr (std::is_same_v<T, Emphasis>) {
-              out += "<em>";
-              RenderInlines(n.children, out);
-              out += "</em>";
-            } else if constexpr (std::is_same_v<T, Strong>) {
-              out += "<strong>";
-              RenderInlines(n.children, out);
-              out += "</strong>";
-            } else if constexpr (std::is_same_v<T, Strikethrough>) {
-              out += "<del>";
-              RenderInlines(n.children, out);
-              out += "</del>";
-            } else if constexpr (std::is_same_v<T, Math>) {
-              // KaTeX-style wrappers (the convention used by cmark's math
-              // extension and most renderers).
-              if (n.display) {
-                out += "<span class=\"math display\">\\[";
-                detail::EscapeHtmlTo(n.content, out);
-                out += "\\]</span>";
-              } else {
-                out += "<span class=\"math inline\">\\(";
-                detail::EscapeHtmlTo(n.content, out);
-                out += "\\)</span>";
-              }
-            } else if constexpr (std::is_same_v<T, Link>) {
-              out += "<a href=\"";
-              if (!(safe && IsDangerousUrl(n.destination))) {
-                detail::EscapeHtmlTo(n.destination, out);
-              }
-              out += '\"';
-              if (!n.title.empty()) {
-                out += " title=\"";
-                detail::EscapeHtmlTo(n.title, out);
-                out += '\"';
-              }
-              out += ">";
-              RenderInlines(n.children, out);
-              out += "</a>";
-            } else if constexpr (std::is_same_v<T, Image>) {
-              out += "<img src=\"";
-              if (!(safe && IsDangerousUrl(n.destination))) {
-                detail::EscapeHtmlTo(n.destination, out);
-              }
-              out += "\" alt=\"";
-              detail::EscapeHtmlTo(n.alt_text, out);
-              out += '"';
-              if (!n.title.empty()) {
-                out += " title=\"";
-                detail::EscapeHtmlTo(n.title, out);
-                out += '\"';
-              }
-              out += " />";
-            } else if constexpr (std::is_same_v<T, HtmlInline>) {
-              if (safe) {
-                out += "<!-- raw HTML omitted -->";
-              } else if (enable_tagfilter &&
-                         detail::tagfilter::IsDisallowedTag(n.content)) {
-                out.append("&lt;");
-                out.append(n.content.substr(1));
-              } else {
-                out += n.content;
-              }
-            }
-          },
-          node);
+      const InlineNode& node = doc.inline_nodes[id];
+      // (An if/else chain rather than std::visit with a capturing lambda:
+      // Safe C++ refuses a lambda capturing `this` in a non-const method.)
+      if (std::holds_alternative<Text>(node)) {
+        detail::EscapeHtmlTo(std::get<Text>(node).content, out);
+      } else if (std::holds_alternative<SoftBreak>(node)) {
+        out += '\n';
+      } else if (std::holds_alternative<HardBreak>(node)) {
+        out += "<br />\n";
+      } else if (std::holds_alternative<Code>(node)) {
+        out += "<code>";
+        detail::EscapeHtmlTo(std::get<Code>(node).content, out);
+        out += "</code>";
+      } else if (std::holds_alternative<Emphasis>(node)) {
+        out += "<em>";
+        RenderInlines(std::get<Emphasis>(node).children, doc, out);
+        out += "</em>";
+      } else if (std::holds_alternative<Strong>(node)) {
+        out += "<strong>";
+        RenderInlines(std::get<Strong>(node).children, doc, out);
+        out += "</strong>";
+      } else if (std::holds_alternative<Strikethrough>(node)) {
+        out += "<del>";
+        RenderInlines(std::get<Strikethrough>(node).children, doc, out);
+        out += "</del>";
+      } else if (std::holds_alternative<Math>(node)) {
+        const Math& n = std::get<Math>(node);
+        // KaTeX-style wrappers (the convention used by cmark's math
+        // extension and most renderers).
+        if (n.display) {
+          out += "<span class=\"math display\">\\[";
+          detail::EscapeHtmlTo(n.content, out);
+          out += "\\]</span>";
+        } else {
+          out += "<span class=\"math inline\">\\(";
+          detail::EscapeHtmlTo(n.content, out);
+          out += "\\)</span>";
+        }
+      } else if (std::holds_alternative<Link>(node)) {
+        const Link& n = std::get<Link>(node);
+        out += "<a href=\"";
+        if (!(safe && IsDangerousUrl(n.destination))) {
+          detail::EscapeHtmlTo(n.destination, out);
+        }
+        out += '\"';
+        if (!n.title.empty()) {
+          out += " title=\"";
+          detail::EscapeHtmlTo(n.title, out);
+          out += '\"';
+        }
+        out += ">";
+        RenderInlines(n.children, doc, out);
+        out += "</a>";
+      } else if (std::holds_alternative<Image>(node)) {
+        const Image& n = std::get<Image>(node);
+        out += "<img src=\"";
+        if (!(safe && IsDangerousUrl(n.destination))) {
+          detail::EscapeHtmlTo(n.destination, out);
+        }
+        out += "\" alt=\"";
+        detail::EscapeHtmlTo(n.alt_text, out);
+        out += '"';
+        if (!n.title.empty()) {
+          out += " title=\"";
+          detail::EscapeHtmlTo(n.title, out);
+          out += '\"';
+        }
+        out += " />";
+      } else if (std::holds_alternative<HtmlInline>(node)) {
+        const HtmlInline& n = std::get<HtmlInline>(node);
+        if (safe) {
+          out += "<!-- raw HTML omitted -->";
+        } else if (enable_tagfilter &&
+                   detail::tagfilter::IsDisallowedTag(n.content)) {
+          out.append("&lt;");
+          out.append(n.content.substr(1));
+        } else {
+          out += n.content;
+        }
+      }
     }
   }
 };
@@ -8268,29 +8035,8 @@ class HtmlRenderer {
 // Public API
 // =============================================================================
 
-// Parser options. Plain CommonMark by default; individual GFM extensions can
-// be turned on: `enable_tables` (the `table` extension), `enable_autolink`
-// (the `autolink` extension, which recognises www/url/email autolinks in plain
-// text in addition to the CommonMark `<...>` autolinks),
-// `enable_strikethrough` (the `strikethrough` extension, which wraps `~`/`~~`
-// delimited text in a <del> node), `enable_tasklist` (the `tasklist`
-// extension, which renders list items beginning with a `[ ]`/`[x]`/`[X]` marker
-// as checkboxes), and `enable_tagfilter` (the `tagfilter` / "Disallowed Raw
-// HTML" extension, which escapes the leading '<' of a fixed set of HTML tags
-// such as <title>, <style>, <script> and <xmp> in raw HTML output; it does not
-// filter URL schemes such as `javascript:` - that is a consumer/sanitiser
-// concern, matching cmark-gfm/GFM). `enable_latex_math` (the `latexmath`
-// extension, mirroring md4c's MD_FLAG_LATEXMATHSPANS) recognises `$...$`
-// (inline) and `$$...$$` (display) LaTeX math spans with verbatim content.
-//
-// `safe` selects cmark's safe rendering (its default unless `--unsafe` is
-// given): raw HTML blocks and inline HTML are replaced by
-// `<!-- raw HTML omitted -->`, link and image destinations with a
-// `javascript:`, `vbscript:`, `file:` or non-image `data:` scheme are
-// rendered empty, and <details> sections keep only their `open` attribute.
-// It is off by default, as CommonMark itself passes raw HTML through; turn it
-// on when rendering untrusted input (a full HTML sanitiser is still advisable
-// for anything security-critical).
+// Parser options: plain CommonMark by default; enable_* flags select the GFM/
+// math extensions; `safe` enables cmark-style safe rendering of untrusted input.
 struct Options {
   bool enable_tables = false;
   bool enable_autolink = false;
@@ -8319,14 +8065,14 @@ inline Document Parse(std::string_view input, const Options& options) {
 }
 
 // Render a document AST to HTML
-inline std::pmr::string RenderHtml(const Document& doc) {
+inline std::string RenderHtml(const Document& doc) {
   HtmlRenderer renderer;
   return renderer.Render(doc);
 }
 
 // Render a document AST to HTML, applying the render-time options from
 // `options` (the `tagfilter` / Disallowed Raw HTML extension and safe mode).
-inline std::pmr::string RenderHtml(const Document& doc,
+inline std::string RenderHtml(const Document& doc,
                                    const Options& options) {
   HtmlRenderer renderer;
   renderer.enable_tagfilter = options.enable_tagfilter;
@@ -8335,12 +8081,12 @@ inline std::pmr::string RenderHtml(const Document& doc,
 }
 
 // Convenience function: parse Markdown and render to HTML
-inline std::pmr::string MarkdownToHtml(std::string_view input) {
+inline std::string MarkdownToHtml(std::string_view input) {
   return RenderHtml(Parse(input));
 }
 
 // Convenience function: parse Markdown with options and render to HTML
-inline std::pmr::string MarkdownToHtml(std::string_view input,
+inline std::string MarkdownToHtml(std::string_view input,
                                        const Options& options) {
   return RenderHtml(Parse(input, options), options);
 }
@@ -8348,49 +8094,8 @@ inline std::pmr::string MarkdownToHtml(std::string_view input,
 // =============================================================================
 // Streaming API - progressive rendering of incrementally-arriving Markdown
 // =============================================================================
-//
-// `StreamingMarkdownParser` accepts Markdown in arbitrary chunks (e.g. as it
-// arrives over a network) and emits finished blocks as HTML through a callback
-// as soon as they can no longer change. This is useful for progressive
-// rendering where the full document is not available up front.
-//
-// Semantics:
-// - `Feed(chunk)` appends to the internal buffer and emits every block that is
-//   now guaranteed to be final. A block is final once its terminating line has
-//   been seen (or it is an inherently atomic block such as a heading).
-// - The trailing block that may still grow (an open paragraph, block quote,
-//   list, code block, ...) is held back until `Feed` supplies its terminator or
-//   `Flush()` is called. Containers that can be re-opened after a blank line
-//   (block quotes, lists) are held back until definitively terminated, so a
-//   further `> ` or item line rejoins the same block rather than starting a new
-//   one.
-// - `Feed` only re-parses when the chunk contains a line terminator; a chunk
-//   without one cannot finalize any block, so it is buffered at (near) zero
-//   cost. This is what keeps byte/char-by-byte streaming (e.g. LLM output)
-//   cheap. Re-parses are paced by the cost of the previous one (see
-//   kStreamReparseDivisor), so the total work stays linear in the input.
-// - The held-back buffer is capped (default 4 MiB, see `setPendingLimit`). A
-//   chunk that would push the buffer past the limit throws
-//   `std::length_error` and leaves the buffer unchanged.
-// - `Flush()` emits any remaining buffered content, treating the end of input
-//   as a block terminator.
-// - `Reset()` discards all buffered state (the output callback is retained).
-// - Each block's HTML is emitted exactly once and never revised.
-//
-// Link references: definitions are remembered across chunks, so a reference
-// defined before its use (the common case) resolves correctly even when they
-// arrive in different chunks. A reference used before it is defined cannot be
-// resolved retroactively (the definition has not arrived yet); it is rendered
-// literally, matching the limitation inherent to any one-pass stream.
-//
-// Example:
-//   StreamingMarkdownParser parser;
-//   parser.setOutputCallback([](std::string_view html) {
-//     write_to_network(html);
-//   });
-//   parser.Feed(chunk1);
-//   parser.Feed(chunk2);
-//   parser.Flush();
+// `StreamingMarkdownParser` accepts Markdown in arbitrary chunks and emits
+// each finished block's HTML exactly once via the output callback.
 
 // Byte offset in `s` where 0-based line `line_idx` begins, counting line
 // starts exactly the way detail::LineBuffer does (a line is terminated by
@@ -8477,12 +8182,8 @@ class StreamingMarkdownParser {
   // that would push the buffer past this limit throws `std::length_error`.
   void setPendingLimit(size_t limit) { pending_limit_ = limit; }
 
-  // Append a chunk of Markdown and emit any newly-finalized blocks.
-  //
-  // Nothing can finalize on a chunk without a newline, so that case is buffered
-  // without re-parsing (the fast path that makes char/byte-by-byte streaming
-  // cheap). The held-back buffer is capped by `pending_limit_`; a chunk that
-  // would exceed it throws `std::length_error` and leaves the buffer unchanged.
+  // Append a chunk and emit newly-finalized blocks; a chunk without a
+  // newline is buffered without re-parsing (capped by pending_limit_).
   void Feed(std::string_view chunk) {
     if (chunk.empty()) return;
     // (Written so it cannot wrap when the limit was lowered below the
@@ -8491,7 +8192,7 @@ class StreamingMarkdownParser {
         pending_.size() > pending_limit_ - chunk.size()) {
       throw std::length_error("markus: streaming pending buffer limit exceeded");
     }
-    pending_.append(chunk.data(), chunk.size());
+    pending_.append(chunk);
     if (chunk.find_first_of("\r\n") == std::string_view::npos) return;
     EmitCompletedBlocks();
   }
@@ -8503,7 +8204,10 @@ class StreamingMarkdownParser {
     if (pending_.find('[') != std::string::npos) {
       parser_.ExtractLinkRefs(pending_, running_link_refs_);
     }
-    const std::string html = RenderSeeded(pending_);
+    // (Copy pending_ out first: RenderSeeded mutates parser_ and
+    // running_link_refs_, so passing a borrow of pending_ would overlap.)
+    std::string input = pending_;
+    const std::string html = RenderSeeded(input);
     pending_.clear();
     Emit(html);
   }
@@ -8523,8 +8227,8 @@ class StreamingMarkdownParser {
   std::string RenderSeeded(std::string_view input) {
     Document doc = parser_.Parse(input, std::move(running_link_refs_));
     running_link_refs_ = std::move(doc.link_references);
-    std::pmr::string html = RenderHtml(doc, options_);
-    return std::string(html.data(), html.size());
+    std::string html = RenderHtml(doc, options_);
+    return html;
   }
 
   // Pass `html` to the output callback. A copy of the callback is invoked so
@@ -8535,19 +8239,8 @@ class StreamingMarkdownParser {
     callback(html);
   }
 
-  // Emit every block in `pending_` that is guaranteed final, leaving only the
+  // Emit every block in `pending_` guaranteed final, leaving only the
   // trailing (possibly incomplete) top-level block buffered.
-  //
-  // How it works: the settled portion is `pending_` up to and including the
-  // last '\n'. Rendering it yields a `last_top_block` with a termination flag
-  // (see BlockParser::RecordLastTopBlock). If that block is terminated, the
-  // whole settled portion is final and is emitted. If it is still open (an open
-  // paragraph / block quote / list / code block / HTML block that can absorb a
-  // further line), only the leading complete blocks are emitted and the open
-  // block is held back from its first line. Holding the block back from its
-  // first line (rather than guessing via a sentinel probe) is what lets
-  // re-openable containers (lists, block quotes) be rejoined across the blank
-  // lines that separate their items.
   void EmitCompletedBlocks() {
     if (pending_.empty()) return;
 
@@ -8603,28 +8296,10 @@ class StreamingMarkdownParser {
 };
 
 // =============================================================================
-// AST streaming API - progressive rendering to custom targets (e.g. a GUI
-// document model) without going through HTML.
+// AST streaming API - progressive rendering of top-level blocks as an AST
 // =============================================================================
-//
-// `StreamingBlockParser` accepts Markdown in arbitrary chunks and delivers
-// finished *top-level blocks as an AST* through a callback as soon as they can
-// no longer change. This is the counterpart of `StreamingMarkdownParser` for
-// consumers that render from the AST instead of HTML.
-//
-// The callback receives the `Document` the blocks were parsed into together
-// with the half-open range `[first, last)` of top-level blocks to render
-// (`Document::children`). The Document is only guaranteed to be valid while
-// the callback runs; everything the consumer needs (text, node pools, decoded
-// strings) is read-only state of that Document. Its `link_references` are
-// empty: references are already resolved into the inline nodes, and the
-// parser keeps the running definitions itself.
-//
-// The finalization semantics match `StreamingMarkdownParser`: a block is
-// emitted once its terminating line has been seen (or it is atomic); the
-// trailing block that may still grow is held back until its terminator
-// arrives or `Flush()` is called. Each top-level block is delivered exactly
-// once, in order.
+// `StreamingBlockParser` delivers finished top-level blocks as an AST range
+// via a callback; finalization semantics match `StreamingMarkdownParser`.
 
 using BlockStreamCallback =
     std::function<void(const Document&, size_t first, size_t last)>;
@@ -8653,11 +8328,8 @@ class StreamingBlockParser {
   // that would push the buffer past this limit throws `std::length_error`.
   void setPendingLimit(size_t limit) { pending_limit_ = limit; }
 
-  // Append a chunk of Markdown and deliver any newly-finalized blocks.
-  //
-  // Nothing can finalize on a chunk without a newline, so that case is
-  // buffered without re-parsing (the fast path that makes char/byte-by-byte
-  // streaming cheap).
+  // Append a chunk and deliver newly-finalized blocks; a chunk without a
+  // newline is buffered without re-parsing.
   void Feed(std::string_view chunk) {
     if (chunk.empty()) return;
     // (Written so it cannot wrap when the limit was lowered below the
@@ -8666,7 +8338,7 @@ class StreamingBlockParser {
         pending_.size() > pending_limit_ - chunk.size()) {
       throw std::length_error("markus: streaming pending buffer limit exceeded");
     }
-    pending_.append(chunk.data(), chunk.size());
+    pending_.append(chunk);
     if (chunk.find_first_of("\r\n") == std::string_view::npos) return;
     EmitCompletedBlocks();
   }
@@ -8700,16 +8372,8 @@ class StreamingBlockParser {
   const std::string& pending() const { return pending_; }
 
  private:
-  // Deliver every block in `pending_` that is guaranteed final, leaving only
-  // the trailing (possibly incomplete) top-level block buffered.
-  //
-  // The settled portion is `pending_` up to and including the last '\n'.
-  // Parsing it yields a Document whose last top-level block carries the
-  // termination flag recorded by BlockParser (see RecordLastTopBlock). If
-  // that block is still open, it is held back: it is the last element of
-  // `Document::children` and starts at `last_top_block_start_line`.
-  // Pass blocks [first, last) of `doc` to the block callback. A copy of the
-  // callback is invoked so it may replace itself while it runs.
+  // Deliver every block in `pending_` guaranteed final, leaving only the
+  // trailing (possibly incomplete) top-level block buffered.
   void Deliver(const Document& doc, size_t first, size_t last) {
     if (first == last || !on_blocks_) return;
     BlockStreamCallback callback = on_blocks_;
@@ -8768,8 +8432,16 @@ class StreamingBlockParser {
 
 // Convenience: stream the whole input through the callback (feed + flush).
 inline void StreamMarkdownToHtml(std::string_view input,
+                                 HtmlStreamCallback callback) {
+  StreamingMarkdownParser parser;
+  parser.setOutputCallback(std::move(callback));
+  parser.Feed(input);
+  parser.Flush();
+}
+
+inline void StreamMarkdownToHtml(std::string_view input,
                                  HtmlStreamCallback callback,
-                                 const Options& options = Options{}) {
+                                 const Options& options) {
   StreamingMarkdownParser parser(options);
   parser.setOutputCallback(std::move(callback));
   parser.Feed(input);
@@ -8778,191 +8450,151 @@ inline void StreamMarkdownToHtml(std::string_view input,
 
 // Debug: print AST structure
 // Debug suffix appended to a list item line when it is a GFM task list item.
-inline const char* TasklistDebugSuffix(const ListItem& item) {
+inline std::string TasklistDebugSuffix(const ListItem& item) {
   if (!item.is_tasklist) {
     return "";
   }
   return item.tasklist_checked ? " (tasklist checked)" : " (tasklist)";
 }
 
-inline std::pmr::string DebugAst(const Document& doc, int indent = 0) {
-  std::pmr::string result;
-  std::pmr::string prefix(indent * 2, ' ');
+namespace detail {
+
+// (Static free functions instead of mutually recursive std::function lambdas:
+// Safe C++ refuses a std::function holding borrows; args are threaded instead.)
+void DebugInlines(const Document& doc, std::string& result,
+                  const std::vector<InlineNodeId>& node_ids, int ind);
+void DebugBlocks(const Document& doc, std::string& result,
+                 const std::vector<BlockNode>& blocks, int ind);
+
+void DebugInlines(const Document& doc, std::string& result,
+                  const std::vector<InlineNodeId>& node_ids, int ind) {
+  std::string p(ind * 2, ' ');
+  for (InlineNodeId id : node_ids) {
+    const InlineNode& node = doc.inline_nodes[id];
+    // (An if/else chain rather than std::visit with a capturing lambda.)
+    if (std::holds_alternative<Text>(node)) {
+      result += p;
+      result += "Text: \"";
+      result += std::get<Text>(node).content;
+      result += "\"\n";
+    } else if (std::holds_alternative<SoftBreak>(node)) {
+      result += p + "SoftBreak\n";
+    } else if (std::holds_alternative<HardBreak>(node)) {
+      result += p + "HardBreak\n";
+    } else if (std::holds_alternative<Code>(node)) {
+      result += p + "Code: \"" + std::get<Code>(node).content + "\"\n";
+    } else if (std::holds_alternative<Emphasis>(node)) {
+      result += p + "Emphasis\n";
+      DebugInlines(doc, result, std::get<Emphasis>(node).children, ind + 1);
+    } else if (std::holds_alternative<Strong>(node)) {
+      result += p + "Strong\n";
+      DebugInlines(doc, result, std::get<Strong>(node).children, ind + 1);
+    } else if (std::holds_alternative<Strikethrough>(node)) {
+      result += p + "Strikethrough\n";
+      DebugInlines(doc, result, std::get<Strikethrough>(node).children,
+                   ind + 1);
+    } else if (std::holds_alternative<Math>(node)) {
+      const Math& n = std::get<Math>(node);
+      result += p;
+      result += n.display ? "MathDisplay: \"" : "Math: \"";
+      result += n.content;
+      result += "\"\n";
+    } else if (std::holds_alternative<Link>(node)) {
+      result += p + "Link: " + std::get<Link>(node).destination + "\n";
+      DebugInlines(doc, result, std::get<Link>(node).children, ind + 1);
+    } else if (std::holds_alternative<Image>(node)) {
+      result += p + "Image: " + std::get<Image>(node).destination + "\n";
+    } else if (std::holds_alternative<HtmlInline>(node)) {
+      result += p;
+      result += "HtmlInline: ";
+      result += std::get<HtmlInline>(node).content;
+      result += "\n";
+    }
+  }
+}
+
+// Debug a single block (the if/else chain DebugBlocks uses per element).
+void DebugOneBlock(const Document& doc, std::string& result,
+                   const BlockNode& block, int ind) {
+  std::string p(ind * 2, ' ');
+  // (An if/else chain rather than std::visit with a capturing lambda.)
+  if (std::holds_alternative<Paragraph>(block)) {
+    result += p + "Paragraph\n";
+    DebugInlines(doc, result, std::get<Paragraph>(block).children, ind + 1);
+  } else if (std::holds_alternative<Heading>(block)) {
+    result +=
+        std::format("{}Heading (level {})\n", p,
+                    std::get<Heading>(block).level);
+    DebugInlines(doc, result, std::get<Heading>(block).children, ind + 1);
+  } else if (std::holds_alternative<ThematicBreak>(block)) {
+    result += p + "ThematicBreak\n";
+  } else if (std::holds_alternative<CodeBlock>(block)) {
+    const CodeBlock& n = std::get<CodeBlock>(block);
+    result += std::format("{}CodeBlock{}", p,
+                          n.info_string.empty()
+                              ? ""
+                              : std::format(" ({})", n.info_string));
+    result += "\n";
+  } else if (std::holds_alternative<DetailsBlock>(block)) {
+    const DetailsBlock& n = std::get<DetailsBlock>(block);
+    result += std::format(
+        "{}DetailsBlock ({} summary block(s), {})\n", p, n.summary.size(),
+        n.closed ? "closed" : "open");
+    DebugBlocks(doc, result, n.summary, ind + 1);
+    DebugBlocks(doc, result, n.children, ind + 1);
+  } else if (std::holds_alternative<HtmlBlock>(block)) {
+    result += std::format("{}HtmlBlock (type {})\n", p,
+                          std::get<HtmlBlock>(block).block_type);
+  } else if (std::holds_alternative<BlockQuote>(block)) {
+    result += p + "BlockQuote\n";
+    DebugBlocks(doc, result, std::get<BlockQuote>(block).children,
+                ind + 1);
+  } else if (std::holds_alternative<List>(block)) {
+    const List& n = std::get<List>(block);
+    result += p + "List (" + (n.is_ordered ? "ordered" : "unordered") +
+              (n.is_tight ? ", tight" : ", loose") + ")\n";
+    for (const auto& item : n.items) {
+      result += p + "  ListItem";
+      result += TasklistDebugSuffix(item);
+      result += "\n";
+      DebugBlocks(doc, result, item.children, ind + 2);
+    }
+  } else if (std::holds_alternative<ListItem>(block)) {
+    const ListItem& n = std::get<ListItem>(block);
+    result += p + "ListItem";
+    result += TasklistDebugSuffix(n);
+    result += "\n";
+    DebugBlocks(doc, result, n.children, ind + 1);
+  } else if (std::holds_alternative<Table>(block)) {
+    const Table& n = std::get<Table>(block);
+    result +=
+        std::format("{}Table ({} cols)\n", p, n.alignments.size());
+    for (const auto& row : n.rows) {
+      result += p + (row.is_header ? "  Row (header)\n" : "  Row\n");
+      for (const auto& cell : row.cells) {
+        result += p + "    Cell\n";
+        DebugInlines(doc, result, cell.children, ind + 3);
+      }
+    }
+  }
+}
+
+void DebugBlocks(const Document& doc, std::string& result,
+                 const std::vector<BlockNode>& blocks, int ind) {
+  for (const auto& block : blocks) {
+    DebugOneBlock(doc, result, block, ind);
+  }
+}
+
+}  // namespace detail
+
+inline std::string DebugAst(const Document& doc, int indent = 0) {
+  std::string result;
+  std::string prefix(indent * 2, ' ');
 
   result += prefix + "Document\n";
 
-  std::function<void(const std::pmr::vector<BlockNode>&, int)> print_blocks;
-  std::function<void(const std::pmr::vector<BlockNodeId>&, int)>
-      print_block_ids;
-  std::function<void(const std::pmr::vector<InlineNodeId>&, int)> print_inlines;
-
-  print_inlines = [&](const std::pmr::vector<InlineNodeId>& node_ids, int ind) {
-    std::pmr::string p(ind * 2, ' ');
-    for (InlineNodeId id : node_ids) {
-      const auto& node = doc.inline_nodes[id];
-      std::visit(
-          [&](auto&& n) {
-            using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, Text>) {
-              result += p;
-              result += "Text: \"";
-              result += n.content;
-              result += "\"\n";
-            } else if constexpr (std::is_same_v<T, SoftBreak>) {
-              result += p + "SoftBreak\n";
-            } else if constexpr (std::is_same_v<T, HardBreak>) {
-              result += p + "HardBreak\n";
-            } else if constexpr (std::is_same_v<T, Code>) {
-              result += p + "Code: \"" + n.content + "\"\n";
-            } else if constexpr (std::is_same_v<T, Emphasis>) {
-              result += p + "Emphasis\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Strong>) {
-              result += p + "Strong\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Strikethrough>) {
-              result += p + "Strikethrough\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Math>) {
-              result += p;
-              result += n.display ? "MathDisplay: \"" : "Math: \"";
-              result += n.content;
-              result += "\"\n";
-            } else if constexpr (std::is_same_v<T, Link>) {
-              result += p + "Link: " + n.destination + "\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Image>) {
-              result += p + "Image: " + n.destination + "\n";
-            } else if constexpr (std::is_same_v<T, HtmlInline>) {
-              result += p;
-              result += "HtmlInline: ";
-              result += n.content;
-              result += "\n";
-            }
-          },
-          node);
-    }
-  };
-
-  print_block_ids = [&](const std::pmr::vector<BlockNodeId>& block_ids,
-                        int ind) {
-    std::pmr::string p(ind * 2, ' ');
-    for (BlockNodeId id : block_ids) {
-      const auto& block = doc.block_nodes[id];
-      std::visit(
-          [&](auto&& n) {
-            using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, Paragraph>) {
-              result += p + "Paragraph\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Heading>) {
-              result += std::format("{}Heading (level {})\n", p, n.level);
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, ThematicBreak>) {
-              result += p + "ThematicBreak\n";
-            } else if constexpr (std::is_same_v<T, CodeBlock>) {
-              result += std::format("{}CodeBlock{}", p,
-                                    n.info_string.empty()
-                                        ? ""
-                                        : std::format(" ({})", n.info_string));
-              result += "\n";
-            } else if constexpr (std::is_same_v<T, DetailsBlock>) {
-              result += std::format(
-                  "{}DetailsBlock ({} summary block(s), {})\n", p,
-                  n.summary.size(), n.closed ? "closed" : "open");
-              print_block_ids(n.summary, ind + 1);
-              print_block_ids(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, HtmlBlock>) {
-              result += std::format("{}HtmlBlock (type {})\n", p, n.block_type);
-            } else if constexpr (std::is_same_v<T, BlockQuote>) {
-              result += p + "BlockQuote\n";
-              print_block_ids(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, List>) {
-              result += p + "List (" +
-                        (n.is_ordered ? "ordered" : "unordered") +
-                        (n.is_tight ? ", tight" : ", loose") + ")\n";
-              for (const auto& item : n.items) {
-                result += p + "  ListItem" + TasklistDebugSuffix(item) + "\n";
-                print_block_ids(item.children, ind + 2);
-              }
-            } else if constexpr (std::is_same_v<T, ListItem>) {
-              result += p + "ListItem" + TasklistDebugSuffix(n) + "\n";
-              print_block_ids(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Table>) {
-              result +=
-                  std::format("{}Table ({} cols)\n", p, n.alignments.size());
-              for (const auto& row : n.rows) {
-                result += p + (row.is_header ? "  Row (header)\n" : "  Row\n");
-                for (const auto& cell : row.cells) {
-                  result += p + "    Cell\n";
-                  print_inlines(cell.children, ind + 3);
-                }
-              }
-            }
-          },
-          block);
-    }
-  };
-
-  print_blocks = [&](const std::pmr::vector<BlockNode>& blocks, int ind) {
-    std::pmr::string p(ind * 2, ' ');
-    for (const auto& block : blocks) {
-      std::visit(
-          [&](auto&& n) {
-            using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, Paragraph>) {
-              result += p + "Paragraph\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Heading>) {
-              result += std::format("{}Heading (level {})\n", p, n.level);
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, ThematicBreak>) {
-              result += p + "ThematicBreak\n";
-            } else if constexpr (std::is_same_v<T, CodeBlock>) {
-              result += std::format("{}CodeBlock{}", p,
-                                    n.info_string.empty()
-                                        ? ""
-                                        : std::format(" ({})", n.info_string));
-              result += "\n";
-            } else if constexpr (std::is_same_v<T, DetailsBlock>) {
-              result += std::format(
-                  "{}DetailsBlock ({} summary block(s), {})\n", p,
-                  n.summary.size(), n.closed ? "closed" : "open");
-              print_block_ids(n.summary, ind + 1);
-              print_block_ids(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, HtmlBlock>) {
-              result += std::format("{}HtmlBlock (type {})\n", p, n.block_type);
-            } else if constexpr (std::is_same_v<T, BlockQuote>) {
-              result += p + "BlockQuote\n";
-              print_block_ids(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, List>) {
-              result += p + "List (" +
-                        (n.is_ordered ? "ordered" : "unordered") +
-                        (n.is_tight ? ", tight" : ", loose") + ")\n";
-              for (const auto& item : n.items) {
-                result += p + "  ListItem" + TasklistDebugSuffix(item) + "\n";
-                print_block_ids(item.children, ind + 2);
-              }
-            } else if constexpr (std::is_same_v<T, ListItem>) {
-              result += p + "ListItem" + TasklistDebugSuffix(n) + "\n";
-              print_block_ids(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Table>) {
-              result +=
-                  std::format("{}Table ({} cols)\n", p, n.alignments.size());
-              for (const auto& row : n.rows) {
-                result += p + (row.is_header ? "  Row (header)\n" : "  Row\n");
-                for (const auto& cell : row.cells) {
-                  result += p + "    Cell\n";
-                  print_inlines(cell.children, ind + 3);
-                }
-              }
-            }
-          },
-          block);
-    }
-  };
-
-  print_blocks(doc.children, indent + 1);
+  detail::DebugBlocks(doc, result, doc.children, indent + 1);
   return result;
 }
 

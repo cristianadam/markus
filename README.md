@@ -7,15 +7,16 @@ Vibe coded single-header C++20 Markdown parser that converts Markdown
 to HTML. Implements the [CommonMark specification](https://spec.commonmark.org/) 
 with zero external dependencies.
 
-_Vibe coded with Claude Opus 4.5 and Opencode (qwen 3.6 35b)_
-
-> [!CAUTION]
-> DO NOT USE IN PRODUCTION. This is vibe coded and has not been reviewed by a
-> human. Memory safety has been checked with fuzzing (AddressSanitizer +
-> UndefinedBehaviorSanitizer under both libFuzzer and AFL++, plus the full test
-> suite and a mutation-fuzzing session under [Fil-C](#fil-c-runtime-memory-safety),
-> a runtime memory-safe C/C++ toolchain; see [Fuzzing](#fuzzing)), which found
-> no issues — but fuzzing finds bugs, it does not prove their absence.
+> [!NOTE]
+> This is vibe coded and has not been reviewed by a human. Memory safety is
+> proven at compile time with the Safe C++ compiler (see
+> [Safe C++ (memory-safety proof)](#safe-c-memory-safety-proof)), and has also
+> been checked with fuzzing (AddressSanitizer + UndefinedBehaviorSanitizer
+> under both libFuzzer and AFL++, plus the full test suite and a
+> mutation-fuzzing session under [Fil-C](#fil-c-runtime-memory-safety), a
+> runtime memory-safe C/C++ toolchain), which found no issues. Correctness is
+> covered by the full CommonMark spec test suite, but the code itself has not
+> been human-reviewed.
 
 ## Features
 
@@ -395,6 +396,31 @@ Note: Fil-C's `-O3` is pathologically slow on the large test translation unit
 (>15 min), so the CI job builds at `-O2`; the optimization level does not
 affect Fil-C's runtime checks.
 
+## Safe C++ (memory-safety proof)
+
+As a third, complementary check, `markus.h` and `main.cc` are written to be
+Safe-C++-legal: no raw pointers, no pointer arithmetic, no `new`/`delete`, no
+`__unsafe` escape hatches. This is verified with the Safe C++ compiler
+(`safec++ -fsafe-cxx -fsyntax-only`), which *proves* memory safety at compile
+time rather than checking it at run time:
+
+```bash
+./safe-c-check.sh
+```
+
+The script finds `safec++` via `$SAFECXX`, `PATH`, or a local toolchain, and
+runs it over `safe-c-check/check.cc` (a translation unit exercising the public
+API of `markus.h`) and `main.cc`; it skips with a message if no toolchain is
+present. CI runs the same check in the `safe-c` job of
+`.github/workflows/ci.yml`, and `safe-c-check/Dockerfile` reproduces it
+locally via Docker.
+
+Design notes for Safe C++ compliance: AST nodes own their strings
+(`std::string`, no views into a shared arena); `InlineParser` is a
+`[[gsl::Pointer]]` view class constructed per text over an owning
+`InlineState`; `Result<T>` is `std::optional<T>`; no `std::pmr` (not on the
+Safe C++ allowed-library list).
+
 ## Supported Markdown Features
 
 ### Block Elements
@@ -505,7 +531,6 @@ Markus is now faster than cmark-gfm on every platform and in every extension ben
 ## Requirements
 
 - C++20 compiler (GCC 10+, Clang 10+, MSVC 2019+)
-- Standard library with `<memory_resource>` support
 
 ## License
 

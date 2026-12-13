@@ -1,6 +1,10 @@
+// Safe C++ note: compiled with `safec++ -fsyntax-only` (see safe-c-check.sh);
+// global streams are refused, so input uses std::getline and output fputs.
+#include <cstdio>
 #include <iostream>
-#include <sstream>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -11,29 +15,52 @@
 
 namespace {
 
-void PrintUsage(const char* program_name) {
-  std::cerr << "Usage: " << program_name
-            << " [--ast] [--stream] [--safe] [--unsafe] [-e <ext> ...]\n";
-  std::cerr << "\n";
-  std::cerr << "Reads markdown from stdin and outputs HTML to stdout.\n";
-  std::cerr << "\n";
-  std::cerr << "Options:\n";
-  std::cerr << "  --ast      Print the AST instead of HTML output\n";
-  std::cerr << "  --stream   Stream HTML output as blocks are parsed "
-                "(progressive rendering)\n";
-  std::cerr << "  --safe     Omit raw HTML and dangerous URLs "
-               "(javascript:, ...), like cmark's default\n";
-  std::cerr << "  --unsafe   Accept (and render) raw HTML (the default; "
-               "accepted for cmark compatibility)\n";
-  std::cerr << "  -e <ext>   Enable a GFM extension (table, autolink, "
-                "strikethrough, tasklist, tagfilter, latexmath)\n";
-  std::cerr << "  --help     Show this help message\n";
+void PrintUsage(const std::string& program_name) {
+  std::fputs("Usage: ", stderr);
+  std::fputs(program_name.c_str(), stderr);
+  std::fputs(" [--ast] [--stream] [--safe] [--unsafe] [-e <ext> ...]\n",
+             stderr);
+  std::fputs("\n", stderr);
+  std::fputs("Reads markdown from stdin and outputs HTML to stdout.\n",
+             stderr);
+  std::fputs("\n", stderr);
+  std::fputs("Options:\n", stderr);
+  std::fputs("  --ast      Print the AST instead of HTML output\n", stderr);
+  std::fputs(
+      "  --stream   Stream HTML output as blocks are parsed "
+      "(progressive rendering)\n",
+      stderr);
+  std::fputs(
+      "  --safe     Omit raw HTML and dangerous URLs "
+      "(javascript:, ...), like cmark's default\n",
+      stderr);
+  std::fputs(
+      "  --unsafe   Accept (and render) raw HTML (the default; "
+      "accepted for cmark compatibility)\n",
+      stderr);
+  std::fputs(
+      "  -e <ext>   Enable a GFM extension (table, autolink, "
+      "strikethrough, tasklist, tagfilter, latexmath)\n",
+      stderr);
+  std::fputs("  --help     Show this help message\n", stderr);
 }
 
+// Read all of stdin, preserving the exact bytes. getline sets eofbit exactly
+// when the stored line is the final unterminated one; that tells us whether
+// to append a trailing newline.
 std::string ReadStdin() {
-  std::stringstream buffer;
-  buffer << std::cin.rdbuf();
-  return buffer.str();
+  std::string result;
+  std::string line;
+  bool got_any = false;
+  bool ends_with_newline = false;
+  while (std::getline(std::cin, line)) {
+    if (got_any) result += '\n';
+    result += line;
+    got_any = true;
+    ends_with_newline = !std::cin.eof();
+  }
+  if (got_any && ends_with_newline) result += '\n';
+  return result;
 }
 
 }  // namespace
@@ -48,10 +75,13 @@ int main(int argc, char* argv[]) {
   bool stream_mode = false;
   markus::Options options;
 
+  // Safe C++ allows building a vector<string> from argv.
+  std::vector<std::string> args(argv, argv + argc);
+
   for (int i = 1; i < argc; ++i) {
-    std::string arg = argv[i];
+    const std::string& arg = args[i];
     if (arg == "--help" || arg == "-h") {
-      PrintUsage(argv[0]);
+      PrintUsage(args[0]);
       return 0;
     }
     if (arg == "--ast") {
@@ -66,7 +96,7 @@ int main(int argc, char* argv[]) {
       options.safe = false;
     } else if (arg == "-e") {
       if (i + 1 < argc) {
-        std::string ext = argv[i + 1];
+        std::string ext = args[i + 1];
         if (ext == "table") {
           options.enable_tables = true;
         } else if (ext == "autolink") {
@@ -90,17 +120,23 @@ int main(int argc, char* argv[]) {
     // exercises the progressive path even for piped input.
     markus::StreamingMarkdownParser parser(options);
     parser.setOutputCallback([](std::string_view html) {
-      std::cout.write(html.data(), html.size());
-      std::cout.flush();
+      // html is NUL-free rendered HTML; fputs is Safe-C++-allowed for a
+      // string-literal-or-c_str pointer.
+      std::fputs(std::string(html).c_str(), stdout);
+      std::fflush(stdout);
     });
-    char buf[256];
+    // Safe C++ reads stdin only via std::getline; the newline is re-fed for
+    // every line except the final unterminated one (eofbit set).
+    std::string line;
     try {
-      while (std::cin.read(buf, sizeof(buf)), std::cin.gcount() > 0) {
-        parser.Feed(std::string_view(buf, std::cin.gcount()));
+      while (std::getline(std::cin, line)) {
+        parser.Feed(line);
+        if (!std::cin.eof()) parser.Feed("\n");
       }
       parser.Flush();
     } catch (const std::length_error& e) {
-      std::cerr << "markus: " << e.what() << "\n";
+      std::fputs(e.what(), stderr);
+      std::fputs("\n", stderr);
       return 1;
     }
     return 0;
@@ -108,11 +144,12 @@ int main(int argc, char* argv[]) {
 
   std::string markdown = ReadStdin();
 
+  // fputs stops at the first NUL; markus output is NUL-free, so c_str() works.
   if (ast_mode) {
     markus::Document doc = markus::Parse(markdown, options);
-    std::cout << markus::DebugAst(doc);
+    std::fputs(markus::DebugAst(doc).c_str(), stdout);
   } else {
-    std::cout << markus::MarkdownToHtml(markdown, options);
+    std::fputs(markus::MarkdownToHtml(markdown, options).c_str(), stdout);
   }
 
   return 0;

@@ -98,10 +98,10 @@ std::string Amplify(const char* body, size_t size, uint32_t splitpoint,
 void RunBatch(const std::string& md, const markus::Options& o) {
   // Parse + render: the primary quadratic target.
   markus::Document doc = markus::Parse(md, o);
-  std::pmr::string html = markus::RenderHtml(doc, o);
+  std::string html = markus::RenderHtml(doc, o);
   (void)html;
   // Exercise the AST debug printer (a second, different node traversal).
-  std::pmr::string ast = markus::DebugAst(doc);
+  std::string ast = markus::DebugAst(doc);
   (void)ast;
 }
 

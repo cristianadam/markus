@@ -68,6 +68,29 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 cmake --build build
 ```
 
+## Safe C++ (memory-safety proof)
+
+`markus.h` and `main.cc` are written to be Safe-C++-legal (no raw pointers,
+pointer arithmetic, `new`/`delete`, `__unsafe`, etc.). Verify with:
+
+```bash
+./safe-c-check.sh
+```
+
+The script finds `safec++` via `$SAFECXX`, `PATH`, or the local toolchain
+(`/Users/cristian/Tools/safe-c-macos-arm64/bin/safec++`) and runs
+`safec++ -fsafe-cxx -fsyntax-only` over `safe-c-check/check.cc` (a TU
+exercising `markus.h`) and `main.cc`; it skips with a message if no toolchain
+is present. CI runs the same check in the `safe-c` job of
+`.github/workflows/ci.yml` (Safe C release package in a container), and
+`safe-c-check/Dockerfile` reproduces it locally via Docker.
+
+Design notes for Safe C++ compliance: AST nodes own their strings
+(`std::string`, no views into a shared arena); `InlineParser` is a
+`[[gsl::Pointer]]` view class constructed per text over an owning
+`InlineState`; `Result<T>` is `std::optional<T>`; no `std::pmr` (not on the
+Safe C++ allowed-library list).
+
 ## Fuzzing
 
 `fuzz/` holds the fuzzing harness (modeled on cmark-gfm's `fuzz/`): a single
@@ -109,3 +132,4 @@ benchmark comparison target.
 - `CMakeLists.txt` — top-level CMake build configuration
 - `run_tests.sh` — wrapper that builds and runs ctest (supports specific test numbers)
 - `run_bench.sh` — wrapper that builds and runs the benchmark binary
+- `safe-c-check.sh` — runs `safec++ -fsafe-cxx -fsyntax-only` over `markus.h` (via `safe-c-check/check.cc`) and `main.cc`; skips with a message if the Safe C++ toolchain is not found

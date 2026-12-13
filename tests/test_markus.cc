@@ -377,8 +377,8 @@ GEN_SPEC_TEST(
 
 namespace {
 
-std::string ToStd(const std::pmr::string& s) {
-  return std::string(s.data(), s.size());
+std::string ToStd(const std::string& s) {
+  return s;
 }
 
 std::string Regular(const std::string& input,
@@ -787,11 +787,11 @@ TEST(DetailsBlock, ParsesSummaryAndContent) {
   // The summary is parsed markdown: one paragraph.
   ASSERT_EQ(1u, d->summary.size());
   ASSERT_NE(nullptr,
-            std::get_if<markus::Paragraph>(&doc.block_nodes[d->summary[0]]));
+            std::get_if<markus::Paragraph>(&d->summary[0]));
   // The body is parsed markdown: one paragraph child.
   ASSERT_EQ(1u, d->children.size());
   ASSERT_NE(nullptr,
-            std::get_if<markus::Paragraph>(&doc.block_nodes[d->children[0]]));
+            std::get_if<markus::Paragraph>(&d->children[0]));
 }
 
 TEST(DetailsBlock, NoSummary) {
@@ -802,7 +802,7 @@ TEST(DetailsBlock, NoSummary) {
   EXPECT_TRUE(d->summary.empty());
   ASSERT_EQ(1u, d->children.size());
   ASSERT_NE(nullptr,
-            std::get_if<markus::Paragraph>(&doc.block_nodes[d->children[0]]));
+            std::get_if<markus::Paragraph>(&d->children[0]));
 }
 
 TEST(DetailsBlock, UnclosedAtEofIsOpen) {
@@ -841,7 +841,7 @@ TEST(DetailsBlock, BlankLinesDoNotTerminate) {
   EXPECT_TRUE(d->closed);
   ASSERT_EQ(1u, d->children.size());
   ASSERT_NE(nullptr,
-            std::get_if<markus::Paragraph>(&doc.block_nodes[d->children[0]]));
+            std::get_if<markus::Paragraph>(&d->children[0]));
   EXPECT_NE(nullptr, std::get_if<markus::Paragraph>(&doc.children[1]));
 }
 
@@ -853,10 +853,10 @@ TEST(DetailsBlock, CaseInsensitiveTags) {
   EXPECT_TRUE(d->closed);
   ASSERT_EQ(1u, d->summary.size());
   ASSERT_NE(nullptr,
-            std::get_if<markus::Paragraph>(&doc.block_nodes[d->summary[0]]));
+            std::get_if<markus::Paragraph>(&d->summary[0]));
   ASSERT_EQ(1u, d->children.size());
   ASSERT_NE(nullptr,
-            std::get_if<markus::Paragraph>(&doc.block_nodes[d->children[0]]));
+            std::get_if<markus::Paragraph>(&d->children[0]));
 }
 
 TEST(DetailsBlock, KeepsOpeningTagAttributes) {
@@ -933,12 +933,12 @@ TEST(DetailsBlock, MarkdownHeadingInSummary) {
   // body holds a single paragraph.
   ASSERT_EQ(1u, d->summary.size());
   const auto* heading =
-      std::get_if<markus::Heading>(&doc.block_nodes[d->summary[0]]);
+      std::get_if<markus::Heading>(&d->summary[0]);
   ASSERT_NE(nullptr, heading);
   EXPECT_EQ(4, heading->level);
   ASSERT_EQ(1u, d->children.size());
   ASSERT_NE(nullptr,
-            std::get_if<markus::Paragraph>(&doc.block_nodes[d->children[0]]));
+            std::get_if<markus::Paragraph>(&d->children[0]));
 
   const std::string html = Regular(input);
   EXPECT_NE(std::string::npos, html.find("<h4>"));
@@ -958,11 +958,11 @@ TEST(DetailsBlock, BodyIsParsedAsMarkdown) {
   ASSERT_NE(nullptr, d);
   ASSERT_EQ(3u, d->children.size());
   ASSERT_NE(nullptr,
-            std::get_if<markus::Paragraph>(&doc.block_nodes[d->children[0]]));
+            std::get_if<markus::Paragraph>(&d->children[0]));
   ASSERT_NE(nullptr,
-            std::get_if<markus::CodeBlock>(&doc.block_nodes[d->children[1]]));
+            std::get_if<markus::CodeBlock>(&d->children[1]));
   ASSERT_NE(nullptr,
-            std::get_if<markus::List>(&doc.block_nodes[d->children[2]]));
+            std::get_if<markus::List>(&d->children[2]));
 
   const std::string html = Regular(input);
   EXPECT_NE(std::string::npos, html.find("<strong>bold</strong>"));

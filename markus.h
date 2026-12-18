@@ -247,11 +247,11 @@ struct Image {
 };
 
 struct HtmlInline {
-  // Owns its text, same contract as Text::content.
-  std::string content;
+  // A span of the block text, like Text.
+  Text text;
 
-  explicit HtmlInline(std::string_view c) : content(c) {}
   HtmlInline() = default;
+  explicit HtmlInline(Text t) : text(std::move(t)) {}
 };
 
 // Variant type for inline content
@@ -3549,11 +3549,11 @@ class [[gsl::Pointer]] InlineParser {
         }
 
         // Check for HTML tag
+        size_t html_start = pos_;
         auto html = TryParseHtmlInline();
         if (html) {
-          // (Build the owning node first: Safe C++ refuses passing the view
-          // itself through Emit's forwarding reference.)
-          HtmlInline node(*html);
+          // TryParseHtmlInline returns text_[html_start, pos_).
+          HtmlInline node(Text(src_, html_start, pos_ - html_start));
           state_.result_scratch_.push_back(AddToPool(std::move(node)));
           continue;
         }
@@ -6898,9 +6898,7 @@ class BlockParser {
           skip = content_pos;  // Skip to actual content
         }
 
-        // (Owning: first_content outlives the Advance() below, and Safe C++
-        // refuses a borrow of the line buffer live across a member call.)
-        std::string first_content{expanded_trimmed.substr(skip)};
+        std::string_view first_content = expanded_trimmed.substr(skip);
 
         // GFM `tasklist` extension: if the first line of the item begins with a
         // `[ ]`, `[x]` or `[X]` marker followed by a space or tab, it is a task
@@ -6934,7 +6932,9 @@ class BlockParser {
 
         item_buf += first_content;
         item_buf += '\n';
-        Advance();
+        // A field write, not Advance(): first_content is still used below and
+        // the checker ends every borrow of the object at a non-const call.
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         had_blank_line = false;
 
         // Collect continuation lines
@@ -7748,7 +7748,8 @@ class HtmlRenderer {
         const Text& t = std::get<Text>(node);
         text_size += t.is_span ? t.len : t.owned.size();
       } else if (std::holds_alternative<HtmlInline>(node)) {
-        text_size += std::get<HtmlInline>(node).content.size();
+        const Text& t = std::get<HtmlInline>(node).text;
+        text_size += t.is_span ? t.len : t.owned.size();
       } else if (std::holds_alternative<Code>(node)) {
         text_size += std::get<Code>(node).content.size();
       } else if (std::holds_alternative<Math>(node)) {
@@ -8091,15 +8092,16 @@ class HtmlRenderer {
         }
         out += " />";
       } else if (std::holds_alternative<HtmlInline>(node)) {
-        const HtmlInline& n = std::get<HtmlInline>(node);
+        std::string_view content =
+            TextContent(std::get<HtmlInline>(node).text, doc);
         if (safe) {
           out += "<!-- raw HTML omitted -->";
         } else if (enable_tagfilter &&
-                   detail::tagfilter::IsDisallowedTag(n.content)) {
+                   detail::tagfilter::IsDisallowedTag(content)) {
           out.append("&lt;");
-          out.append(n.content.substr(1));
+          out.append(content.substr(1));
         } else {
-          out += n.content;
+          out += content;
         }
       }
     }
@@ -8582,7 +8584,7 @@ void DebugInlines(const Document& doc, std::string& result,
     } else if (std::holds_alternative<HtmlInline>(node)) {
       result += p;
       result += "HtmlInline: ";
-      result += std::get<HtmlInline>(node).content;
+      result += TextContent(std::get<HtmlInline>(node).text, doc);
       result += "\n";
     }
   }

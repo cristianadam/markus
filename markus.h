@@ -404,8 +404,9 @@ using LinkRefMap =
     std::map<std::string,
                   std::pair<std::string, std::string>, std::less<>>;
 
-// Parsed Markdown AST. A self-contained Document: every node owns its strings,
-// so the input need not outlive it and copies are plain deep copies.
+// Parsed Markdown AST. A self-contained Document: text nodes and code blocks
+// hold spans (indices) into `texts`, which the Document owns, so the input
+// need not outlive it and copies are plain deep copies.
 struct Document {
   std::vector<BlockNode> children;
 

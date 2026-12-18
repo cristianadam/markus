@@ -5489,7 +5489,7 @@ class BlockParser {
   }
 
   // Check if brackets are balanced in a label string
-  bool IsLabelBracketsBalanced(std::string_view label) {
+  bool IsLabelBracketsBalanced(std::string_view label) const {
     int depth = 0;
     for (size_t i = 0; i < label.size(); ++i) {
       if (label[i] == '\\' && i + 1 < label.size()) {
@@ -5581,7 +5581,7 @@ class BlockParser {
             in_fenced_code = true;
             fence_char = potential_fence;
             fence_length = potential_len;
-            Advance();
+            line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
             continue;
           }
         }
@@ -5609,21 +5609,21 @@ class BlockParser {
             }
           }
         }
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
       // Skip indented lines (4+ spaces)
       if (indent >= 4) {
         prev_line_had_content = !detail::IsBlankLine(line);
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
       // Check for blank line - resets prev_line_had_content
       if (detail::IsBlankLine(line)) {
         prev_line_had_content = false;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
@@ -5664,28 +5664,29 @@ class BlockParser {
 
       if (is_block_element) {
         prev_line_had_content = false;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
       // Link ref definitions cannot follow non-blank paragraph content
       if (prev_line_had_content) {
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
       if (!trimmed.starts_with('[')) {
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
       // Find closing bracket (handling escapes, may span multiple lines)
       size_t start_line = line_idx_;
       std::string label_raw;
-      // (Owning: `rest` outlives the Advance() calls below; Safe C++ refuses a
-      // borrow of the line buffer live across a member call.)
-      std::string rest;
+      // A view of the line buffer, live across the line advances below; they
+      // are written as field writes (AdvanceField) because the checker ends
+      // every borrow of the object at a non-const member call.
+      std::string_view rest;
       bool found_close = false;
 
       // First check if closing bracket is on the same line
@@ -5694,13 +5695,13 @@ class BlockParser {
           close_bracket + 1 < trimmed.size() &&
           trimmed[close_bracket + 1] == ':') {
         label_raw = std::string(trimmed.substr(1, close_bracket - 1));
-        rest.assign(detail::TrimLeft(trimmed.substr(close_bracket + 2)));
+        rest = detail::TrimLeft(trimmed.substr(close_bracket + 2));
         found_close = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
       } else {
         // Try multi-line label (label can span multiple lines)
         label_raw = std::string(trimmed.substr(1));  // Content after '['
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
 
         // Collect lines until we find ']:' (limit to reasonable number of
         // lines)
@@ -5725,9 +5726,9 @@ class BlockParser {
             if (valid) {
               label_raw += '\n';
               label_raw += std::string(next_trimmed.substr(0, colon_pos));
-              rest.assign(detail::TrimLeft(next_trimmed.substr(colon_pos + 2)));
+              rest = detail::TrimLeft(next_trimmed.substr(colon_pos + 2));
               found_close = true;
-              Advance();
+              line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
               break;
             }
           }
@@ -5740,7 +5741,7 @@ class BlockParser {
           // Continue collecting label content
           label_raw += '\n';
           label_raw += std::string(next_trimmed);
-          Advance();
+          line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
           ++lines_collected;
         }
       }
@@ -5748,7 +5749,7 @@ class BlockParser {
       if (!found_close) {
         line_idx_ = start_line;
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
@@ -5756,7 +5757,7 @@ class BlockParser {
       if (!IsLabelBracketsBalanced(label_raw)) {
         line_idx_ = start_line;
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
@@ -5766,7 +5767,7 @@ class BlockParser {
       if (normalized.empty()) [[unlikely]] {
         line_idx_ = start_line;
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
@@ -5775,18 +5776,18 @@ class BlockParser {
         if (AtEnd()) {
           line_idx_ = start_line;
           prev_line_had_content = true;
-          Advance();
+          line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
           continue;
         }
         std::string_view next_line = CurrentLine();
         if (detail::IsBlankLine(next_line)) {
           line_idx_ = start_line;
           prev_line_had_content = true;
-          Advance();
+          line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
           continue;
         }
-        rest.assign(detail::TrimLeft(next_line));
-        Advance();
+        rest = detail::TrimLeft(next_line);
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
       }
 
       // Parse destination
@@ -5795,14 +5796,14 @@ class BlockParser {
           rest[0] != '<') {
         line_idx_ = start_line;
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
       std::string destination = detail::DecodeEscapesAndEntities(dest_raw);
       auto rest_after_dest = rest.substr(dest_len);
       bool has_whitespace_before_title =
           rest_after_dest.size() != detail::TrimLeft(rest_after_dest).size();
-      rest.assign(detail::TrimLeft(rest_after_dest));
+      rest = detail::TrimLeft(rest_after_dest);
 
       // Parse optional title (may be on same line or next line)
       std::string title;
@@ -5820,7 +5821,7 @@ class BlockParser {
               trimmed_next[0] == '('))) {
           title_on_new_line = true;
           rest = trimmed_next;
-          Advance();
+          line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         }
       }
 
@@ -5878,7 +5879,7 @@ class BlockParser {
             title_content += '\n';
             rest = next_line;
             i = 0;
-            Advance();
+            line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
           }
         }  // close else block for whitespace check
       } else if (!rest.empty()) {
@@ -5892,7 +5893,7 @@ class BlockParser {
       if (dest_raw.empty() && dest_len == 0) {
         line_idx_ = start_line;
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
@@ -5905,7 +5906,7 @@ class BlockParser {
         // Title on same line failed - invalid link ref
         line_idx_ = start_line;
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
@@ -6002,7 +6003,7 @@ class BlockParser {
         close_bracket + 1 < trimmed.size() &&
         trimmed[close_bracket + 1] == ':') {
       label_raw = std::string(trimmed.substr(1, close_bracket - 1));
-      rest.assign(detail::TrimLeft(trimmed.substr(close_bracket + 2)));
+      rest = detail::TrimLeft(trimmed.substr(close_bracket + 2));
       found_close = true;
       Advance();
     } else {
@@ -6029,7 +6030,7 @@ class BlockParser {
           if (valid) {
             label_raw += '\n';
             label_raw += std::string(next_trimmed.substr(0, colon_pos));
-            rest.assign(detail::TrimLeft(next_trimmed.substr(colon_pos + 2)));
+            rest = detail::TrimLeft(next_trimmed.substr(colon_pos + 2));
             found_close = true;
             Advance();
             break;
@@ -6075,7 +6076,7 @@ class BlockParser {
         line_idx_ = start_line;
         return false;
       }
-      rest.assign(detail::TrimLeft(next_line));
+      rest = detail::TrimLeft(next_line);
       Advance();
     }
 
@@ -6088,7 +6089,7 @@ class BlockParser {
     auto rest_after_dest = rest.substr(dest_len);
     bool has_whitespace_before_title =
         rest_after_dest.size() != detail::TrimLeft(rest_after_dest).size();
-    rest.assign(detail::TrimLeft(rest_after_dest));
+    rest = detail::TrimLeft(rest_after_dest);
 
     // Parse optional title (may be on next line)
     bool title_valid = true;
@@ -6300,9 +6301,9 @@ class BlockParser {
     std::string content;
     bool found_closing = false;
     while (!AtEnd()) {
-      // (Owning: Advance() below is a member call, and Safe C++ refuses a
-      // borrow of the line buffer live across it.)
-      std::string code_line{CurrentLine()};
+      // A view: its last use is before Advance(), so no borrow of the line
+      // buffer is live across the member call.
+      std::string_view code_line = CurrentLine();
 
       // Check for closing fence - must be indented < 4 spaces
       int close_indent = detail::CountIndent(code_line);

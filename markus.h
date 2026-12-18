@@ -149,13 +149,52 @@ constexpr InlineNodeId kInvalidInlineNodeId = ~uint32_t(0);
 // =============================================================================
 
 struct Text {
-  // Owns its text (Safe C++ forbids view fields in classes that also own
-  // memory), so the Document remains self-contained.
-  std::string content;
+  // Either a span (off, len) of the block text the inline parser read, kept in
+  // Document::texts[src], or computed text in `owned`. Safe C++ refuses a
+  // string_view field in a class that also owns memory, and refuses an owner
+  // holding views, so the span is indices; TextContent() resolves it.
+  std::string owned;
+  uint32_t src = 0;
+  uint32_t off = 0;
+  uint32_t len = 0;
+  bool is_span = false;
 
-  explicit Text(std::string_view c) : content(c) {}
+  explicit Text(std::string_view c) : owned(c) {}
   Text() = default;
+  Text(uint32_t s, size_t o, size_t l)
+      : src(s),
+        off(static_cast<uint32_t>(o)),
+        len(static_cast<uint32_t>(l)),
+        is_span(true) {}
 };
+
+// The text of `t`, given the block text `base` its span indexes.
+inline std::string_view TextIn(const Text& t [[clang::lifetimebound]],
+                               std::string_view base [[clang::lifetimebound]]) {
+  if (t.is_span) return base.substr(t.off, t.len);
+  return t.owned;
+}
+
+inline bool TextEmpty(const Text& t) {
+  return t.is_span ? t.len == 0 : t.owned.empty();
+}
+
+inline void KeepTextPrefix(Text& t, size_t n) {
+  if (t.is_span) {
+    t.len = static_cast<uint32_t>(n);
+  } else {
+    t.owned.resize(n);
+  }
+}
+
+inline void DropTextPrefix(Text& t, size_t n) {
+  if (t.is_span) {
+    t.off += static_cast<uint32_t>(n);
+    t.len -= static_cast<uint32_t>(n);
+  } else {
+    t.owned.erase(0, n);
+  }
+}
 
 struct SoftBreak {};
 
@@ -373,8 +412,17 @@ struct Document {
   // rather than iterating the pool.
   std::vector<InlineNode> inline_nodes;
 
+  // Raw text of each inline-parsed block (paragraph, heading, table cell), in
+  // parse order; Text spans index into these.
+  std::vector<std::string> texts;
+
   Document() = default;
 };
+
+inline std::string_view TextContent(const Text& t, const Document& doc) {
+  if (t.is_span) return std::string_view(doc.texts[t.src]).substr(t.off, t.len);
+  return t.owned;
+}
 
 // =============================================================================
 // Utility Functions
@@ -479,11 +527,18 @@ inline void EscapeHtmlTo(std::string_view text, std::string& out) {
   // find() calls. Produces byte-identical output to the table scan below.
   if (len >= 48) {
     size_t i = 0;
+    // Each cursor is re-searched only once it falls behind i: searching all
+    // four from i every time rescans to the end for any character that is
+    // rare, which is quadratic in the number of escapes.
+    size_t amp = text.find('&');
+    size_t lt = text.find('<');
+    size_t gt = text.find('>');
+    size_t qt = text.find('"');
     while (i < len) {
-      size_t amp = text.find('&', i);
-      size_t lt = text.find('<', i);
-      size_t gt = text.find('>', i);
-      size_t qt = text.find('"', i);
+      if (amp < i) amp = text.find('&', i);
+      if (lt < i) lt = text.find('<', i);
+      if (gt < i) gt = text.find('>', i);
+      if (qt < i) qt = text.find('"', i);
       size_t best = std::string_view::npos;
       if (amp != std::string_view::npos) best = amp;
       if (lt != std::string_view::npos && lt < best) best = lt;
@@ -3085,12 +3140,16 @@ struct InlineState {
 // node pool and scratch state; one parser is constructed per text.
 class [[gsl::Pointer]] InlineParser {
  public:
+  // `src` is the index `text` will have in Document::texts once parsed; the
+  // Text spans this parser emits carry it.
   InlineParser(std::string_view text, const LinkRefMap& link_refs,
-               std::vector<InlineNode>& inline_pool, InlineState& state)
+               std::vector<InlineNode>& inline_pool, InlineState& state,
+               uint32_t src = 0)
       : text_(text),
         link_references_(link_refs),
         inline_pool_(inline_pool),
-        state_(state) {}
+        state_(state),
+        src_(src) {}
 
   std::vector<InlineNodeId> Parse() {
     // The scan caches below describe the previous text; start afresh.
@@ -3123,6 +3182,7 @@ class [[gsl::Pointer]] InlineParser {
   const LinkRefMap& link_references_;
   std::vector<InlineNode>& inline_pool_;
   InlineState& state_;
+  uint32_t src_ = 0;
 
   // Raw-HTML scan caches: the earliest position from which a search for the
   // terminator of a comment (`-->`), CDATA section (`]]>`), processing
@@ -3154,7 +3214,7 @@ class [[gsl::Pointer]] InlineParser {
   void FlushText() {
     if (in_span_ && text_start_ < pos_) {
       state_.result_scratch_.push_back(
-          Emit<Text>(std::string(text_.substr(text_start_, pos_ - text_start_))));
+          EmitSpan(text_start_, pos_ - text_start_));
       in_span_ = false;
     }
   }
@@ -3168,7 +3228,7 @@ class [[gsl::Pointer]] InlineParser {
       }
       if (end > text_start_) {
         state_.result_scratch_.push_back(
-            Emit<Text>(std::string(text_.substr(text_start_, end - text_start_))));
+            EmitSpan(text_start_, end - text_start_));
       }
       in_span_ = false;
     }
@@ -3182,7 +3242,7 @@ class [[gsl::Pointer]] InlineParser {
   }
 
   void LiteralBracket() {
-    state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, 1))));
+    state_.result_scratch_.push_back(EmitSpan(pos_, size_t{1}));
     ++pos_;
   }
 
@@ -3295,6 +3355,12 @@ class [[gsl::Pointer]] InlineParser {
   }
 
   // Add a node to the pool and return its ID
+  // A Text span of text_; off and len are taken by value so the arguments do
+  // not overlap the parser itself.
+  InlineNodeId EmitSpan(size_t off, size_t len) {
+    return AddToPool(Text(src_, off, len));
+  }
+
   InlineNodeId AddToPool(InlineNode node) {
     uint16_t depth = NodeDepth(node);
     InlineNodeId id;
@@ -3427,7 +3493,7 @@ class [[gsl::Pointer]] InlineParser {
         char next = text_[pos_ + 1];
         if (detail::IsAsciiPunctuation(next)) {
           FlushText();
-          state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_ + 1, 1))));
+          state_.result_scratch_.push_back(EmitSpan(pos_ + 1, size_t{1}));
           pos_ += 2;
           continue;
         } else if (next == '\n') {
@@ -3525,7 +3591,7 @@ class [[gsl::Pointer]] InlineParser {
         FlushText();
 
         // Add the delimiter characters as text - view into input
-        state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, run_length))));
+        state_.result_scratch_.push_back(EmitSpan(pos_, run_length));
 
         // Add delimiter to stack
         state_.delimiter_scratch_.emplace_back(state_.result_scratch_.size() - 1, pos_, run_length, c,
@@ -3553,7 +3619,7 @@ class [[gsl::Pointer]] InlineParser {
         FlushText();
 
         // Add the tilde run as text - view into input
-        state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, run_length))));
+        state_.result_scratch_.push_back(EmitSpan(pos_, run_length));
 
         if (run_length <= 2) {
           bool left_flanking = IsLeftFlanking(run_start, run_length);
@@ -3585,7 +3651,7 @@ class [[gsl::Pointer]] InlineParser {
         FlushText();
 
         // Add the dollar run as text - view into input
-        state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, run_length))));
+        state_.result_scratch_.push_back(EmitSpan(pos_, run_length));
 
         if (run_length <= 2) {
           bool can_open = MathCanOpen(run_start);
@@ -3608,7 +3674,7 @@ class [[gsl::Pointer]] InlineParser {
 
         size_t bracket_text_pos = pos_;  // Position in original text
         size_t len = is_image ? 2 : 1;
-        state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, len))));  // "![" or "["
+        state_.result_scratch_.push_back(EmitSpan(pos_, len));  // "![" or "["
         state_.delimiter_scratch_.emplace_back(state_.result_scratch_.size() - 1, bracket_text_pos, 1,
                                      is_image ? '!' : '[', true, false, true);
         state_.bracket_scratch_.push_back({state_.delimiter_scratch_.size() - 1, 0});
@@ -4446,7 +4512,7 @@ class [[gsl::Pointer]] InlineParser {
     for (InlineNodeId id : node_ids) {
       const InlineNode& node = inline_pool_[id];
       if (std::holds_alternative<Text>(node)) {
-        out += std::get<Text>(node).content;
+        out += TextIn(std::get<Text>(node), text_);
       } else if (std::holds_alternative<Code>(node)) {
         out += std::get<Code>(node).content;
       } else if (std::holds_alternative<Math>(node)) {
@@ -4663,16 +4729,15 @@ class [[gsl::Pointer]] InlineParser {
         // Delimiters are consumed from the END of the opener run and the
         // BEGINNING of the closer run.
         if (opener.count > delim_count) {
-          auto& opener_content = std::get<Text>(Node(out[o.out_pos])).content;
-          opener_content = opener_content.substr(0, opener.count - delim_count);
+          KeepTextPrefix(std::get<Text>(Node(out[o.out_pos])),
+                         opener.count - delim_count);
           opener.count -= delim_count;
         } else {
           Node(out[o.out_pos]) = Text("");
           opener.active = false;
         }
         if (closer.count > delim_count) {
-          auto& closer_content = std::get<Text>(Node(out[closer_pos])).content;
-          closer_content = closer_content.substr(delim_count);
+          DropTextPrefix(std::get<Text>(Node(out[closer_pos])), delim_count);
           closer.count -= delim_count;
         } else {
           Node(out[closer_pos]) = Text("");
@@ -4699,7 +4764,7 @@ class [[gsl::Pointer]] InlineParser {
     for (size_t i = 0; i < out.size(); ++i) {
       InlineNodeId id = out[i];
       bool empty_text = std::holds_alternative<Text>(inline_pool_[id]) &&
-                        std::get<Text>(inline_pool_[id]).content.empty();
+                        TextEmpty(std::get<Text>(inline_pool_[id]));
       if (empty_text) {
         to_release.push_back(id);
         continue;
@@ -5003,7 +5068,7 @@ class [[gsl::Pointer]] InlineParser {
   // node IDs onto `state_.result_scratch_`; kept as is when it contains none.
   void SplitAutolinks(InlineNodeId id) {
     std::vector<InlineNodeId>& out = state_.result_scratch_;
-    std::string text = std::get<Text>(Node(id)).content;
+    std::string text(TextIn(std::get<Text>(Node(id)), text_));
     if (text.empty()) return;
     std::string_view text_view{text};
     size_t text_start = 0;
@@ -5056,11 +5121,11 @@ class [[gsl::Pointer]] InlineParser {
         i = run_end;
         continue;
       }
-      size_t run_size = std::get<Text>(Node(first)).content.size();
+      size_t run_size = TextIn(std::get<Text>(Node(first)), text_).size();
       while (run_end < snapshot.size() &&
              std::holds_alternative<Text>(Node(snapshot[run_end]))) {
         run_size +=
-            std::get<Text>(Node(snapshot[run_end])).content.size();
+            TextIn(std::get<Text>(Node(snapshot[run_end])), text_).size();
         ++run_end;
       }
       if (run_end - i > 1) {
@@ -5069,9 +5134,9 @@ class [[gsl::Pointer]] InlineParser {
         std::string merged;
         merged.reserve(run_size);
         for (size_t j = i; j < run_end; ++j) {
-          merged.append(std::get<Text>(Node(snapshot[j])).content);
+          merged.append(TextIn(std::get<Text>(Node(snapshot[j])), text_));
         }
-        std::get<Text>(Node(first)).content = std::move(merged);
+        Node(first) = Text(merged);
         for (size_t j = i + 1; j < run_end; ++j) Release(snapshot[j]);
       }
       i = run_end;
@@ -7581,20 +7646,26 @@ class BlockParser {
     if (std::holds_alternative<Paragraph>(block)) {
       std::string text =
           StableText(std::get<Paragraph>(block).raw_content);
-      InlineParser parser(text, doc.link_references, doc.inline_nodes, state);
+      uint32_t src = static_cast<uint32_t>(doc.texts.size());
+      InlineParser parser(text, doc.link_references, doc.inline_nodes, state,
+                          src);
       parser.enable_autolink = enable_autolink;
       parser.enable_strikethrough = enable_strikethrough;
       parser.enable_latex_math = enable_latex_math;
       std::vector<InlineNodeId> children = parser.Parse();
+      doc.texts.push_back(std::move(text));
       std::get<Paragraph>(block).children = std::move(children);
     } else if (std::holds_alternative<Heading>(block)) {
       std::string text =
           StableText(std::get<Heading>(block).raw_content);
-      InlineParser parser(text, doc.link_references, doc.inline_nodes, state);
+      uint32_t src = static_cast<uint32_t>(doc.texts.size());
+      InlineParser parser(text, doc.link_references, doc.inline_nodes, state,
+                          src);
       parser.enable_autolink = enable_autolink;
       parser.enable_strikethrough = enable_strikethrough;
       parser.enable_latex_math = enable_latex_math;
       std::vector<InlineNodeId> children = parser.Parse();
+      doc.texts.push_back(std::move(text));
       std::get<Heading>(block).children = std::move(children);
     } else if (std::holds_alternative<DetailsBlock>(block)) {
       ParseInlines(std::get<DetailsBlock>(block).summary, doc, state);
@@ -7620,12 +7691,14 @@ class BlockParser {
       for (size_t i = 0; i < positions.size(); ++i) {
         auto [r, c] = positions[i];
         std::string text = std::move(texts[i]);
+        uint32_t src = static_cast<uint32_t>(doc.texts.size());
         InlineParser parser(text, doc.link_references, doc.inline_nodes,
-                            state);
+                            state, src);
         parser.enable_autolink = enable_autolink;
         parser.enable_strikethrough = enable_strikethrough;
         parser.enable_latex_math = enable_latex_math;
         std::vector<InlineNodeId> children = parser.Parse();
+        doc.texts.push_back(std::move(text));
         std::get<Table>(block).rows[r].cells[c].children =
             std::move(children);
       }
@@ -7671,7 +7744,8 @@ class HtmlRenderer {
     size_t text_size = 0;
     for (const auto& node : doc.inline_nodes) {
       if (std::holds_alternative<Text>(node)) {
-        text_size += std::get<Text>(node).content.size();
+        const Text& t = std::get<Text>(node);
+        text_size += t.is_span ? t.len : t.owned.size();
       } else if (std::holds_alternative<HtmlInline>(node)) {
         text_size += std::get<HtmlInline>(node).content.size();
       } else if (std::holds_alternative<Code>(node)) {
@@ -7951,7 +8025,7 @@ class HtmlRenderer {
       // (An if/else chain rather than std::visit with a capturing lambda:
       // Safe C++ refuses a lambda capturing `this` in a non-const method.)
       if (std::holds_alternative<Text>(node)) {
-        detail::EscapeHtmlTo(std::get<Text>(node).content, out);
+        detail::EscapeHtmlTo(TextContent(std::get<Text>(node), doc), out);
       } else if (std::holds_alternative<SoftBreak>(node)) {
         out += '\n';
       } else if (std::holds_alternative<HardBreak>(node)) {
@@ -8475,7 +8549,7 @@ void DebugInlines(const Document& doc, std::string& result,
     if (std::holds_alternative<Text>(node)) {
       result += p;
       result += "Text: \"";
-      result += std::get<Text>(node).content;
+      result += TextContent(std::get<Text>(node), doc);
       result += "\"\n";
     } else if (std::holds_alternative<SoftBreak>(node)) {
       result += p + "SoftBreak\n";

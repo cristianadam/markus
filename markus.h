@@ -161,6 +161,11 @@ struct Text {
 
   explicit Text(std::string_view c) : owned(c) {}
   Text() = default;
+  static Text Owned(std::string&& c) {
+    Text t;
+    t.owned = std::move(c);
+    return t;
+  }
   Text(uint32_t s, size_t o, size_t l)
       : src(s),
         off(static_cast<uint32_t>(o)),
@@ -288,15 +293,16 @@ struct ThematicBreak {};
 
 struct CodeBlock {
   std::string info_string;  // Language hint (e.g., "cpp", "python")
-  std::string content;
+  // A span of the parser's line text when the code lines sit in it unchanged
+  // (fence at indent 0, '\n' line breaks), else owned.
+  Text text;
   bool is_fenced = false;
   char fence_char = 0;  // '`' or '~' when fenced, 0 for indented code blocks
 
   CodeBlock() = default;
-  CodeBlock(std::string info, std::string content, bool fenced,
-            char fence = 0)
+  CodeBlock(std::string info, Text text, bool fenced, char fence = 0)
       : info_string(std::move(info)),
-        content(std::move(content)),
+        text(std::move(text)),
         is_fenced(fenced),
         fence_char(fence) {}
 };
@@ -2416,6 +2422,28 @@ class LineBuffer {
 
   // Byte offset (into the underlying text) where line `idx` begins.
   size_t OffsetOf(size_t idx) const { return line_offsets_[idx].offset; }
+
+  // Whether line `idx` ends in a single '\n' that the next line follows.
+  bool FollowedByNewline(size_t idx) const {
+    if (idx + 1 >= line_offsets_.size()) return false;
+    size_t end = line_offsets_[idx].offset + line_offsets_[idx].length;
+    std::string_view text = using_input_ ? std::string_view(input_)
+                                         : std::string_view(buffer_);
+    return line_offsets_[idx + 1].offset == end + 1 && end < text.size() &&
+           text[end] == '\n';
+  }
+
+  // Moves out the text the line offsets index (the lines become invalid).
+  std::string TakeText() {
+    std::string out;
+    if (using_input_) {
+      out.swap(input_);
+    } else {
+      out.swap(buffer_);
+    }
+    line_offsets_.clear();
+    return out;
+  }
 
  private:
   // Index of the first '\n', '\r' or NUL in s[i, size), or size. Checks a word
@@ -5283,6 +5311,10 @@ class BlockParser {
                        size_t& nested_bytes, size_t nested_budget,
                        bool input_ends_with_break, bool input_has_bracket) {
     line_idx_ = 0;
+    // The line text moves into doc.texts[text_src_] when parsing ends, so
+    // blocks can keep spans of it (CodeBlock) instead of copies.
+    text_src_ = static_cast<uint32_t>(doc.texts.size());
+    doc.texts.emplace_back();
 
     // The top-level parse reaches this point before any nested parser, so size
     // the pool for top-level blocks from its line count (growth moves blocks).
@@ -5308,6 +5340,7 @@ class BlockParser {
     // Second pass: parse blocks
     line_idx_ = 0;
     ParseBlocks(blocks, doc, nested_bytes, nested_budget);
+    doc.texts[text_src_] = lines_.TakeText();
   }
 
  private:
@@ -5315,6 +5348,7 @@ class BlockParser {
   // pointing into single buffer, vs vector<string> with many allocations
   detail::LineBuffer lines_;
   size_t line_idx_ = 0;
+  uint32_t text_src_ = 0;  // index of lines_' text in Document::texts
 
 
   // Real (non-artifact) line count of the current input, set by
@@ -6230,6 +6264,14 @@ class BlockParser {
     return true;
   }
 
+  // Appends lines [from, to) each followed by '\n'.
+  void CopyLinesWithNewlines(size_t from, size_t to, std::string& out) const {
+    for (size_t i = from; i < to; ++i) {
+      out.append(lines_[i]);
+      out += '\n';
+    }
+  }
+
   bool TryParseFencedCodeBlock(std::vector<BlockNode>& blocks) {
     std::string_view line = CurrentLine();
     int indent = detail::CountIndent(line);
@@ -6264,9 +6306,15 @@ class BlockParser {
 
     Advance();
 
-    // Collect code content
+    // Collect code content. While span_ok, the content is exactly the source
+    // lines first_line..last_line with their '\n's, so nothing is copied; the
+    // first line that breaks that copies what came before into `content`.
     std::string content;
     bool found_closing = false;
+    bool span_ok = indent == 0;
+    const size_t first_line = line_idx_;
+    size_t last_line = first_line;
+    bool any_line = false;
     while (!AtEnd()) {
       // A view: its last use is before Advance(), so no borrow of the line
       // buffer is live across the member call.
@@ -6302,22 +6350,48 @@ class BlockParser {
         }
       }
 
-      // Remove indentation from code line (appends directly, no intermediate
-      // string)
-      detail::AppendRemoveIndent(code_line, indent, content);
-      content += '\n';
+      if (span_ok && any_line && !lines_.FollowedByNewline(last_line)) {
+        span_ok = false;
+        CopyLinesWithNewlines(first_line, line_idx_, content);
+      }
+      if (!span_ok) {
+        // Remove indentation from code line (appends directly, no
+        // intermediate string)
+        detail::AppendRemoveIndent(code_line, indent, content);
+        content += '\n';
+      }
+      last_line = line_idx_;
+      any_line = true;
       Advance();
     }
+    if (span_ok && any_line && found_closing &&
+        !lines_.FollowedByNewline(last_line)) {
+      span_ok = false;
+      CopyLinesWithNewlines(first_line, last_line + 1, content);
+    }
 
-    // If unclosed, remove the trailing newline that was added for the last line
-    // (CommonMark spec: unclosed blocks don't include final newline)
-    if (!found_closing && !content.empty() && content.back() == '\n') {
-      content.pop_back();
+    Text text;
+    if (span_ok) {
+      if (any_line) {
+        size_t start = lines_.OffsetOf(first_line);
+        size_t end = lines_.OffsetOf(last_line) + lines_[last_line].size();
+        // Closed: the last line's '\n' is content; unclosed: it is not
+        // (CommonMark: unclosed blocks don't include the final newline).
+        if (found_closing) ++end;
+        text = Text(text_src_, start, end - start);
+      }
+    } else {
+      // If unclosed, remove the trailing newline that was added for the last
+      // line (CommonMark spec: unclosed blocks don't include final newline)
+      if (!found_closing && !content.empty() && content.back() == '\n') {
+        content.pop_back();
+      }
+      text = Text::Owned(std::move(content));
     }
 
     last_fence_found_closing_ = found_closing;
     blocks.emplace_back(std::in_place_type<CodeBlock>, std::move(info_string),
-                        std::move(content), true, fence_char);
+                        std::move(text), true, fence_char);
     return true;
   }
 
@@ -7234,7 +7308,7 @@ class BlockParser {
       return false;
 
     blocks.emplace_back(std::in_place_type<CodeBlock>, std::string{},
-                        std::move(content), false);
+                        Text::Owned(std::move(content)), false);
     return true;
   }
 
@@ -7753,7 +7827,7 @@ class HtmlRenderer {
     } else if (std::holds_alternative<ThematicBreak>(block)) {
       out += "<hr />\n";
     } else if (std::holds_alternative<CodeBlock>(block)) {
-      RenderCodeBlock(std::get<CodeBlock>(block), out);
+      RenderCodeBlock(std::get<CodeBlock>(block), doc, out);
     } else if (std::holds_alternative<DetailsBlock>(block)) {
       RenderDetailsBlock(std::get<DetailsBlock>(block), doc, out);
     } else if (std::holds_alternative<HtmlBlock>(block)) {
@@ -7805,7 +7879,9 @@ class HtmlRenderer {
     }
   }
 
-  void RenderCodeBlock(const CodeBlock& block, std::string& out) {
+  void RenderCodeBlock(const CodeBlock& block, const Document& doc,
+                       std::string& out) {
+    std::string_view content = TextContent(block.text, doc);
     if (!block.info_string.empty()) {
       size_t end = block.info_string.find_first_of(" \t");
       std::string_view lang =
@@ -7816,13 +7892,13 @@ class HtmlRenderer {
         out += "<pre><code class=\"language-";
         detail::EscapeHtmlTo(lang, out);
         out += "\">";
-        detail::EscapeHtmlTo(block.content, out);
+        detail::EscapeHtmlTo(content, out);
         out += "</code></pre>\n";
         return;
       }
     }
     out += "<pre><code>";
-    detail::EscapeHtmlTo(block.content, out);
+    detail::EscapeHtmlTo(content, out);
     out += "</code></pre>\n";
   }
 

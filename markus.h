@@ -520,73 +520,46 @@ inline constexpr auto kEscapeLens = MakeEscapeLens();
 
 // Writes escaped HTML directly to output buffer; long spans use
 // std::string_view::find (vectorized memchr), short spans a byte-by-byte scan.
+inline constexpr uint64_t kOnes = 0x0101010101010101ULL;
+inline constexpr uint64_t kHighs = 0x8080808080808080ULL;
+
+// Little-endian 8 bytes of s at i (i + 8 <= s.size()).
+inline uint64_t Load64(std::string_view s, size_t i) {
+  uint64_t w = 0;
+  for (size_t k = 0; k < 8; ++k) {
+    w |= uint64_t(static_cast<uint8_t>(s[i + k])) << (8 * k);
+  }
+  return w;
+}
+
+inline uint64_t HasZeroByte(uint64_t v) { return (v - kOnes) & ~v & kHighs; }
+
 inline void EscapeHtmlTo(std::string_view text, std::string& out) {
   const size_t len = text.size();
-
-  // Fast path: find-based scan for spans long enough to amortize the four
-  // find() calls. Produces byte-identical output to the table scan below.
-  if (len >= 48) {
-    size_t i = 0;
-    // Each cursor is re-searched only once it falls behind i: searching all
-    // four from i every time rescans to the end for any character that is
-    // rare, which is quadratic in the number of escapes.
-    size_t amp = text.find('&');
-    size_t lt = text.find('<');
-    size_t gt = text.find('>');
-    size_t qt = text.find('"');
-    while (i < len) {
-      if (amp < i) amp = text.find('&', i);
-      if (lt < i) lt = text.find('<', i);
-      if (gt < i) gt = text.find('>', i);
-      if (qt < i) qt = text.find('"', i);
-      size_t best = std::string_view::npos;
-      if (amp != std::string_view::npos) best = amp;
-      if (lt != std::string_view::npos && lt < best) best = lt;
-      if (gt != std::string_view::npos && gt < best) best = gt;
-      if (qt != std::string_view::npos && qt < best) best = qt;
-      if (best == std::string_view::npos) {
-        // No escape characters left: append the remainder and finish.
-        out.append(text.substr(i));
-        return;
-      }
-      if (best > i) {
-        out.append(text.substr(i, best - i));
-      }
-      switch (text[best]) {
-        case '&':
-          out.append("&amp;");
-          break;
-        case '<':
-          out.append("&lt;");
-          break;
-        case '>':
-          out.append("&gt;");
-          break;
-        default:
-          out.append("&quot;");
-          break;
-      }
-      i = best + 1;
-    }
-    return;
-  }
-
+  auto has_byte = [](uint64_t word, char c) {
+    return HasZeroByte(word ^ (kOnes * static_cast<unsigned char>(c)));
+  };
   size_t i = 0;
   while (i < len) {
     size_t start = i;
+    // Skip whole 8-byte words that contain no special character.
+    while (i + 8 <= len) {
+      uint64_t word = Load64(text, i);
+      if (has_byte(word, '&') | has_byte(word, '<') | has_byte(word, '>') |
+          has_byte(word, '"')) {
+        break;
+      }
+      i += 8;
+    }
+    // Locate the special character (within the flagged word, or the tail).
     while (i < len && !kEscapeTableV2[static_cast<unsigned char>(text[i])]) {
       ++i;
     }
-
-    // Batch copy safe span
     if (i > start) {
       out.append(text.substr(start, i - start));
     }
-
-    // Handle escaped character
     if (i < len) {
-      uint8_t e = kEscapeTableV2[static_cast<unsigned char>(text[i])];
-      switch (e) {
+      switch (kEscapeTableV2[static_cast<unsigned char>(text[i])]) {
         case 1:
           out.append("&amp;");
           break;
@@ -2445,52 +2418,46 @@ class LineBuffer {
   size_t OffsetOf(size_t idx) const { return line_offsets_[idx].offset; }
 
  private:
-  // Split input_ into line offsets using three monotone cursors ('\n', '\r',
-  // NUL), each a forward-only find (memchr), so the total work is O(n).
+  // Index of the first '\n', '\r' or NUL in s[i, size), or size. Checks a word
+  // at a time (the classic SWAR zero-byte test); the word is assembled from
+  // indexed bytes, which the compiler turns into one load, because Safe C++
+  // refuses the memcpy type pun. One inlined scan beats a memchr call per line.
+  static size_t FindLineBreakOrNul(std::string_view s, size_t i) {
+    const size_t len = s.size();
+    for (; i + 8 <= len; i += 8) {
+      uint64_t w = Load64(s, i);
+      if (HasZeroByte(w) | HasZeroByte(w ^ (kOnes * '\n')) |
+          HasZeroByte(w ^ (kOnes * '\r'))) {
+        break;
+      }
+    }
+    for (; i < len; ++i) {
+      char c = s[i];
+      if (c == '\n' || c == '\r' || c == '\0') return i;
+    }
+    return len;
+  }
+
   void ScanLines(bool no_nulls) {
-    const size_t len = input_.size();
+    const std::string_view in(input_);
+    const size_t len = in.size();
     line_offsets_.reserve(len / 32 + 4);
     size_t line_start = 0;
-    size_t p_nl = input_.find('\n', 0);
-    size_t p_r = input_.find('\r', 0);
-    size_t p_z = input_.find('\0', 0);
+    size_t i = 0;
     bool has_nul = false;
-    while (line_start < len) {
-      // Earliest terminator at or after line_start.
-      size_t nl = (p_nl == std::string_view::npos) ? len : p_nl;
-      size_t brk = nl;
-      char brk_char = '\n';
-      if (p_r != std::string_view::npos && p_r < nl) {
-        brk = p_r;
-        brk_char = '\r';
-      }
-      if (p_z != std::string_view::npos && p_z < brk) [[unlikely]] {
+    while ((i = FindLineBreakOrNul(in, i)) < len) {
+      char c = in[i];
+      if (c == '\0') [[unlikely]] {
         if (!no_nulls) {
           has_nul = true;
           break;
         }
-        // no_nulls: skip this NUL, scanning from p_z + 1 so NULs before the
-        // line break are not skipped over.
-        p_z = input_.find('\0', p_z + 1);
+        ++i;
         continue;
       }
-      line_offsets_.emplace_back(line_start, brk - line_start);
-      // Advance past the terminator (handling \r\n).
-      if (brk_char == '\r' && brk + 1 < len && input_[brk + 1] == '\n') {
-        line_start = brk + 2;
-      } else {
-        line_start = brk + 1;
-      }
-      // Re-advance any cursor that now lags behind line_start.
-      if (p_nl == std::string_view::npos || p_nl < line_start) {
-        p_nl = input_.find('\n', line_start);
-      }
-      if (p_r != std::string_view::npos && p_r < line_start) {
-        p_r = input_.find('\r', line_start);
-      }
-      if (p_z != std::string_view::npos && p_z < line_start) {
-        p_z = input_.find('\0', line_start);
-      }
+      line_offsets_.emplace_back(line_start, i - line_start);
+      if (c == '\r' && i + 1 < len && in[i + 1] == '\n') ++i;
+      line_start = ++i;
     }
     if (has_nul) {
       // Safe C++: the loop's borrow of input_ ends at the call, so rebuild

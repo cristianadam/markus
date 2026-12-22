@@ -149,13 +149,57 @@ constexpr InlineNodeId kInvalidInlineNodeId = ~uint32_t(0);
 // =============================================================================
 
 struct Text {
-  // Owns its text (Safe C++ forbids view fields in classes that also own
-  // memory), so the Document remains self-contained.
-  std::string content;
+  // Either a span (off, len) of the block text the inline parser read, kept in
+  // Document::texts[src], or computed text in `owned`. Safe C++ refuses a
+  // string_view field in a class that also owns memory, and refuses an owner
+  // holding views, so the span is indices; TextContent() resolves it.
+  std::string owned;
+  uint32_t src = 0;
+  uint32_t off = 0;
+  uint32_t len = 0;
+  bool is_span = false;
 
-  explicit Text(std::string_view c) : content(c) {}
+  explicit Text(std::string_view c) : owned(c) {}
   Text() = default;
+  static Text Owned(std::string&& c) {
+    Text t;
+    t.owned = std::move(c);
+    return t;
+  }
+  Text(uint32_t s, size_t o, size_t l)
+      : src(s),
+        off(static_cast<uint32_t>(o)),
+        len(static_cast<uint32_t>(l)),
+        is_span(true) {}
 };
+
+// The text of `t`, given the block text `base` its span indexes.
+inline std::string_view TextIn(const Text& t [[clang::lifetimebound]],
+                               std::string_view base [[clang::lifetimebound]]) {
+  if (t.is_span) return base.substr(t.off, t.len);
+  return t.owned;
+}
+
+inline bool TextEmpty(const Text& t) {
+  return t.is_span ? t.len == 0 : t.owned.empty();
+}
+
+inline void KeepTextPrefix(Text& t, size_t n) {
+  if (t.is_span) {
+    t.len = static_cast<uint32_t>(n);
+  } else {
+    t.owned.resize(n);
+  }
+}
+
+inline void DropTextPrefix(Text& t, size_t n) {
+  if (t.is_span) {
+    t.off += static_cast<uint32_t>(n);
+    t.len -= static_cast<uint32_t>(n);
+  } else {
+    t.owned.erase(0, n);
+  }
+}
 
 struct SoftBreak {};
 
@@ -208,11 +252,11 @@ struct Image {
 };
 
 struct HtmlInline {
-  // Owns its text, same contract as Text::content.
-  std::string content;
+  // A span of the block text, like Text.
+  Text text;
 
-  explicit HtmlInline(std::string_view c) : content(c) {}
   HtmlInline() = default;
+  explicit HtmlInline(Text t) : text(std::move(t)) {}
 };
 
 // Variant type for inline content
@@ -249,15 +293,16 @@ struct ThematicBreak {};
 
 struct CodeBlock {
   std::string info_string;  // Language hint (e.g., "cpp", "python")
-  std::string content;
+  // A span of the parser's line text when the code lines sit in it unchanged
+  // (fence at indent 0, '\n' line breaks), else owned.
+  Text text;
   bool is_fenced = false;
   char fence_char = 0;  // '`' or '~' when fenced, 0 for indented code blocks
 
   CodeBlock() = default;
-  CodeBlock(std::string info, std::string content, bool fenced,
-            char fence = 0)
+  CodeBlock(std::string info, Text text, bool fenced, char fence = 0)
       : info_string(std::move(info)),
-        content(std::move(content)),
+        text(std::move(text)),
         is_fenced(fenced),
         fence_char(fence) {}
 };
@@ -359,8 +404,9 @@ using LinkRefMap =
     std::map<std::string,
                   std::pair<std::string, std::string>, std::less<>>;
 
-// Parsed Markdown AST. A self-contained Document: every node owns its strings,
-// so the input need not outlive it and copies are plain deep copies.
+// Parsed Markdown AST. A self-contained Document: text nodes and code blocks
+// hold spans (indices) into `texts`, which the Document owns, so the input
+// need not outlive it and copies are plain deep copies.
 struct Document {
   std::vector<BlockNode> children;
 
@@ -373,8 +419,17 @@ struct Document {
   // rather than iterating the pool.
   std::vector<InlineNode> inline_nodes;
 
+  // Raw text of each inline-parsed block (paragraph, heading, table cell), in
+  // parse order; Text spans index into these.
+  std::vector<std::string> texts;
+
   Document() = default;
 };
+
+inline std::string_view TextContent(const Text& t, const Document& doc) {
+  if (t.is_span) return std::string_view(doc.texts[t.src]).substr(t.off, t.len);
+  return t.owned;
+}
 
 // =============================================================================
 // Utility Functions
@@ -472,66 +527,46 @@ inline constexpr auto kEscapeLens = MakeEscapeLens();
 
 // Writes escaped HTML directly to output buffer; long spans use
 // std::string_view::find (vectorized memchr), short spans a byte-by-byte scan.
+inline constexpr uint64_t kOnes = 0x0101010101010101ULL;
+inline constexpr uint64_t kHighs = 0x8080808080808080ULL;
+
+// Little-endian 8 bytes of s at i (i + 8 <= s.size()).
+inline uint64_t Load64(std::string_view s, size_t i) {
+  uint64_t w = 0;
+  for (size_t k = 0; k < 8; ++k) {
+    w |= uint64_t(static_cast<uint8_t>(s[i + k])) << (8 * k);
+  }
+  return w;
+}
+
+inline uint64_t HasZeroByte(uint64_t v) { return (v - kOnes) & ~v & kHighs; }
+
 inline void EscapeHtmlTo(std::string_view text, std::string& out) {
   const size_t len = text.size();
-
-  // Fast path: find-based scan for spans long enough to amortize the four
-  // find() calls. Produces byte-identical output to the table scan below.
-  if (len >= 48) {
-    size_t i = 0;
-    while (i < len) {
-      size_t amp = text.find('&', i);
-      size_t lt = text.find('<', i);
-      size_t gt = text.find('>', i);
-      size_t qt = text.find('"', i);
-      size_t best = std::string_view::npos;
-      if (amp != std::string_view::npos) best = amp;
-      if (lt != std::string_view::npos && lt < best) best = lt;
-      if (gt != std::string_view::npos && gt < best) best = gt;
-      if (qt != std::string_view::npos && qt < best) best = qt;
-      if (best == std::string_view::npos) {
-        // No escape characters left: append the remainder and finish.
-        out.append(text.substr(i));
-        return;
-      }
-      if (best > i) {
-        out.append(text.substr(i, best - i));
-      }
-      switch (text[best]) {
-        case '&':
-          out.append("&amp;");
-          break;
-        case '<':
-          out.append("&lt;");
-          break;
-        case '>':
-          out.append("&gt;");
-          break;
-        default:
-          out.append("&quot;");
-          break;
-      }
-      i = best + 1;
-    }
-    return;
-  }
-
+  auto has_byte = [](uint64_t word, char c) {
+    return HasZeroByte(word ^ (kOnes * static_cast<unsigned char>(c)));
+  };
   size_t i = 0;
   while (i < len) {
     size_t start = i;
+    // Skip whole 8-byte words that contain no special character.
+    while (i + 8 <= len) {
+      uint64_t word = Load64(text, i);
+      if (has_byte(word, '&') | has_byte(word, '<') | has_byte(word, '>') |
+          has_byte(word, '"')) {
+        break;
+      }
+      i += 8;
+    }
+    // Locate the special character (within the flagged word, or the tail).
     while (i < len && !kEscapeTableV2[static_cast<unsigned char>(text[i])]) {
       ++i;
     }
-
-    // Batch copy safe span
     if (i > start) {
       out.append(text.substr(start, i - start));
     }
-
-    // Handle escaped character
     if (i < len) {
-      uint8_t e = kEscapeTableV2[static_cast<unsigned char>(text[i])];
-      switch (e) {
+      switch (kEscapeTableV2[static_cast<unsigned char>(text[i])]) {
         case 1:
           out.append("&amp;");
           break;
@@ -2389,53 +2424,69 @@ class LineBuffer {
   // Byte offset (into the underlying text) where line `idx` begins.
   size_t OffsetOf(size_t idx) const { return line_offsets_[idx].offset; }
 
+  // Whether line `idx` ends in a single '\n' that the next line follows.
+  bool FollowedByNewline(size_t idx) const {
+    if (idx + 1 >= line_offsets_.size()) return false;
+    size_t end = line_offsets_[idx].offset + line_offsets_[idx].length;
+    std::string_view text = using_input_ ? std::string_view(input_)
+                                         : std::string_view(buffer_);
+    return line_offsets_[idx + 1].offset == end + 1 && end < text.size() &&
+           text[end] == '\n';
+  }
+
+  // Moves out the text the line offsets index (the lines become invalid).
+  std::string TakeText() {
+    std::string out;
+    if (using_input_) {
+      out.swap(input_);
+    } else {
+      out.swap(buffer_);
+    }
+    line_offsets_.clear();
+    return out;
+  }
+
  private:
-  // Split input_ into line offsets using three monotone cursors ('\n', '\r',
-  // NUL), each a forward-only find (memchr), so the total work is O(n).
+  // Index of the first '\n', '\r' or NUL in s[i, size), or size. Checks a word
+  // at a time (the classic SWAR zero-byte test); the word is assembled from
+  // indexed bytes, which the compiler turns into one load, because Safe C++
+  // refuses the memcpy type pun. One inlined scan beats a memchr call per line.
+  static size_t FindLineBreakOrNul(std::string_view s, size_t i) {
+    const size_t len = s.size();
+    for (; i + 8 <= len; i += 8) {
+      uint64_t w = Load64(s, i);
+      if (HasZeroByte(w) | HasZeroByte(w ^ (kOnes * '\n')) |
+          HasZeroByte(w ^ (kOnes * '\r'))) {
+        break;
+      }
+    }
+    for (; i < len; ++i) {
+      char c = s[i];
+      if (c == '\n' || c == '\r' || c == '\0') return i;
+    }
+    return len;
+  }
+
   void ScanLines(bool no_nulls) {
-    const size_t len = input_.size();
+    const std::string_view in(input_);
+    const size_t len = in.size();
     line_offsets_.reserve(len / 32 + 4);
     size_t line_start = 0;
-    size_t p_nl = input_.find('\n', 0);
-    size_t p_r = input_.find('\r', 0);
-    size_t p_z = input_.find('\0', 0);
+    size_t i = 0;
     bool has_nul = false;
-    while (line_start < len) {
-      // Earliest terminator at or after line_start.
-      size_t nl = (p_nl == std::string_view::npos) ? len : p_nl;
-      size_t brk = nl;
-      char brk_char = '\n';
-      if (p_r != std::string_view::npos && p_r < nl) {
-        brk = p_r;
-        brk_char = '\r';
-      }
-      if (p_z != std::string_view::npos && p_z < brk) [[unlikely]] {
+    while ((i = FindLineBreakOrNul(in, i)) < len) {
+      char c = in[i];
+      if (c == '\0') [[unlikely]] {
         if (!no_nulls) {
           has_nul = true;
           break;
         }
-        // no_nulls: skip this NUL, scanning from p_z + 1 so NULs before the
-        // line break are not skipped over.
-        p_z = input_.find('\0', p_z + 1);
+        ++i;
         continue;
       }
-      line_offsets_.emplace_back(line_start, brk - line_start);
-      // Advance past the terminator (handling \r\n).
-      if (brk_char == '\r' && brk + 1 < len && input_[brk + 1] == '\n') {
-        line_start = brk + 2;
-      } else {
-        line_start = brk + 1;
-      }
-      // Re-advance any cursor that now lags behind line_start.
-      if (p_nl == std::string_view::npos || p_nl < line_start) {
-        p_nl = input_.find('\n', line_start);
-      }
-      if (p_r != std::string_view::npos && p_r < line_start) {
-        p_r = input_.find('\r', line_start);
-      }
-      if (p_z != std::string_view::npos && p_z < line_start) {
-        p_z = input_.find('\0', line_start);
-      }
+      line_offsets_.emplace_back(line_start, i - line_start);
+      if (c == '\r' && i + 1 < len && in[i + 1] == '\n') ++i;
+      line_start = ++i;
     }
     if (has_nul) {
       // Safe C++: the loop's borrow of input_ ends at the call, so rebuild
@@ -3085,12 +3136,16 @@ struct InlineState {
 // node pool and scratch state; one parser is constructed per text.
 class [[gsl::Pointer]] InlineParser {
  public:
+  // `src` is the index `text` will have in Document::texts once parsed; the
+  // Text spans this parser emits carry it.
   InlineParser(std::string_view text, const LinkRefMap& link_refs,
-               std::vector<InlineNode>& inline_pool, InlineState& state)
+               std::vector<InlineNode>& inline_pool, InlineState& state,
+               uint32_t src = 0)
       : text_(text),
         link_references_(link_refs),
         inline_pool_(inline_pool),
-        state_(state) {}
+        state_(state),
+        src_(src) {}
 
   std::vector<InlineNodeId> Parse() {
     // The scan caches below describe the previous text; start afresh.
@@ -3123,6 +3178,7 @@ class [[gsl::Pointer]] InlineParser {
   const LinkRefMap& link_references_;
   std::vector<InlineNode>& inline_pool_;
   InlineState& state_;
+  uint32_t src_ = 0;
 
   // Raw-HTML scan caches: the earliest position from which a search for the
   // terminator of a comment (`-->`), CDATA section (`]]>`), processing
@@ -3154,7 +3210,7 @@ class [[gsl::Pointer]] InlineParser {
   void FlushText() {
     if (in_span_ && text_start_ < pos_) {
       state_.result_scratch_.push_back(
-          Emit<Text>(std::string(text_.substr(text_start_, pos_ - text_start_))));
+          EmitSpan(text_start_, pos_ - text_start_));
       in_span_ = false;
     }
   }
@@ -3168,7 +3224,7 @@ class [[gsl::Pointer]] InlineParser {
       }
       if (end > text_start_) {
         state_.result_scratch_.push_back(
-            Emit<Text>(std::string(text_.substr(text_start_, end - text_start_))));
+            EmitSpan(text_start_, end - text_start_));
       }
       in_span_ = false;
     }
@@ -3182,7 +3238,7 @@ class [[gsl::Pointer]] InlineParser {
   }
 
   void LiteralBracket() {
-    state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, 1))));
+    state_.result_scratch_.push_back(EmitSpan(pos_, size_t{1}));
     ++pos_;
   }
 
@@ -3295,6 +3351,12 @@ class [[gsl::Pointer]] InlineParser {
   }
 
   // Add a node to the pool and return its ID
+  // A Text span of text_; off and len are taken by value so the arguments do
+  // not overlap the parser itself.
+  InlineNodeId EmitSpan(size_t off, size_t len) {
+    return AddToPool(Text(src_, off, len));
+  }
+
   InlineNodeId AddToPool(InlineNode node) {
     uint16_t depth = NodeDepth(node);
     InlineNodeId id;
@@ -3427,7 +3489,7 @@ class [[gsl::Pointer]] InlineParser {
         char next = text_[pos_ + 1];
         if (detail::IsAsciiPunctuation(next)) {
           FlushText();
-          state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_ + 1, 1))));
+          state_.result_scratch_.push_back(EmitSpan(pos_ + 1, size_t{1}));
           pos_ += 2;
           continue;
         } else if (next == '\n') {
@@ -3483,11 +3545,11 @@ class [[gsl::Pointer]] InlineParser {
         }
 
         // Check for HTML tag
+        size_t html_start = pos_;
         auto html = TryParseHtmlInline();
         if (html) {
-          // (Build the owning node first: Safe C++ refuses passing the view
-          // itself through Emit's forwarding reference.)
-          HtmlInline node(*html);
+          // TryParseHtmlInline returns text_[html_start, pos_).
+          HtmlInline node(Text(src_, html_start, pos_ - html_start));
           state_.result_scratch_.push_back(AddToPool(std::move(node)));
           continue;
         }
@@ -3525,7 +3587,7 @@ class [[gsl::Pointer]] InlineParser {
         FlushText();
 
         // Add the delimiter characters as text - view into input
-        state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, run_length))));
+        state_.result_scratch_.push_back(EmitSpan(pos_, run_length));
 
         // Add delimiter to stack
         state_.delimiter_scratch_.emplace_back(state_.result_scratch_.size() - 1, pos_, run_length, c,
@@ -3553,7 +3615,7 @@ class [[gsl::Pointer]] InlineParser {
         FlushText();
 
         // Add the tilde run as text - view into input
-        state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, run_length))));
+        state_.result_scratch_.push_back(EmitSpan(pos_, run_length));
 
         if (run_length <= 2) {
           bool left_flanking = IsLeftFlanking(run_start, run_length);
@@ -3585,7 +3647,7 @@ class [[gsl::Pointer]] InlineParser {
         FlushText();
 
         // Add the dollar run as text - view into input
-        state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, run_length))));
+        state_.result_scratch_.push_back(EmitSpan(pos_, run_length));
 
         if (run_length <= 2) {
           bool can_open = MathCanOpen(run_start);
@@ -3608,7 +3670,7 @@ class [[gsl::Pointer]] InlineParser {
 
         size_t bracket_text_pos = pos_;  // Position in original text
         size_t len = is_image ? 2 : 1;
-        state_.result_scratch_.push_back(Emit<Text>(std::string(text_.substr(pos_, len))));  // "![" or "["
+        state_.result_scratch_.push_back(EmitSpan(pos_, len));  // "![" or "["
         state_.delimiter_scratch_.emplace_back(state_.result_scratch_.size() - 1, bracket_text_pos, 1,
                                      is_image ? '!' : '[', true, false, true);
         state_.bracket_scratch_.push_back({state_.delimiter_scratch_.size() - 1, 0});
@@ -4446,7 +4508,7 @@ class [[gsl::Pointer]] InlineParser {
     for (InlineNodeId id : node_ids) {
       const InlineNode& node = inline_pool_[id];
       if (std::holds_alternative<Text>(node)) {
-        out += std::get<Text>(node).content;
+        out += TextIn(std::get<Text>(node), text_);
       } else if (std::holds_alternative<Code>(node)) {
         out += std::get<Code>(node).content;
       } else if (std::holds_alternative<Math>(node)) {
@@ -4663,16 +4725,15 @@ class [[gsl::Pointer]] InlineParser {
         // Delimiters are consumed from the END of the opener run and the
         // BEGINNING of the closer run.
         if (opener.count > delim_count) {
-          auto& opener_content = std::get<Text>(Node(out[o.out_pos])).content;
-          opener_content = opener_content.substr(0, opener.count - delim_count);
+          KeepTextPrefix(std::get<Text>(Node(out[o.out_pos])),
+                         opener.count - delim_count);
           opener.count -= delim_count;
         } else {
           Node(out[o.out_pos]) = Text("");
           opener.active = false;
         }
         if (closer.count > delim_count) {
-          auto& closer_content = std::get<Text>(Node(out[closer_pos])).content;
-          closer_content = closer_content.substr(delim_count);
+          DropTextPrefix(std::get<Text>(Node(out[closer_pos])), delim_count);
           closer.count -= delim_count;
         } else {
           Node(out[closer_pos]) = Text("");
@@ -4699,7 +4760,7 @@ class [[gsl::Pointer]] InlineParser {
     for (size_t i = 0; i < out.size(); ++i) {
       InlineNodeId id = out[i];
       bool empty_text = std::holds_alternative<Text>(inline_pool_[id]) &&
-                        std::get<Text>(inline_pool_[id]).content.empty();
+                        TextEmpty(std::get<Text>(inline_pool_[id]));
       if (empty_text) {
         to_release.push_back(id);
         continue;
@@ -5003,7 +5064,7 @@ class [[gsl::Pointer]] InlineParser {
   // node IDs onto `state_.result_scratch_`; kept as is when it contains none.
   void SplitAutolinks(InlineNodeId id) {
     std::vector<InlineNodeId>& out = state_.result_scratch_;
-    std::string text = std::get<Text>(Node(id)).content;
+    std::string text(TextIn(std::get<Text>(Node(id)), text_));
     if (text.empty()) return;
     std::string_view text_view{text};
     size_t text_start = 0;
@@ -5056,11 +5117,11 @@ class [[gsl::Pointer]] InlineParser {
         i = run_end;
         continue;
       }
-      size_t run_size = std::get<Text>(Node(first)).content.size();
+      size_t run_size = TextIn(std::get<Text>(Node(first)), text_).size();
       while (run_end < snapshot.size() &&
              std::holds_alternative<Text>(Node(snapshot[run_end]))) {
         run_size +=
-            std::get<Text>(Node(snapshot[run_end])).content.size();
+            TextIn(std::get<Text>(Node(snapshot[run_end])), text_).size();
         ++run_end;
       }
       if (run_end - i > 1) {
@@ -5069,9 +5130,9 @@ class [[gsl::Pointer]] InlineParser {
         std::string merged;
         merged.reserve(run_size);
         for (size_t j = i; j < run_end; ++j) {
-          merged.append(std::get<Text>(Node(snapshot[j])).content);
+          merged.append(TextIn(std::get<Text>(Node(snapshot[j])), text_));
         }
-        std::get<Text>(Node(first)).content = std::move(merged);
+        Node(first) = Text(merged);
         for (size_t j = i + 1; j < run_end; ++j) Release(snapshot[j]);
       }
       i = run_end;
@@ -5251,6 +5312,10 @@ class BlockParser {
                        size_t& nested_bytes, size_t nested_budget,
                        bool input_ends_with_break, bool input_has_bracket) {
     line_idx_ = 0;
+    // The line text moves into doc.texts[text_src_] when parsing ends, so
+    // blocks can keep spans of it (CodeBlock) instead of copies.
+    text_src_ = static_cast<uint32_t>(doc.texts.size());
+    doc.texts.emplace_back();
 
     // The top-level parse reaches this point before any nested parser, so size
     // the pool for top-level blocks from its line count (growth moves blocks).
@@ -5276,6 +5341,7 @@ class BlockParser {
     // Second pass: parse blocks
     line_idx_ = 0;
     ParseBlocks(blocks, doc, nested_bytes, nested_budget);
+    doc.texts[text_src_] = lines_.TakeText();
   }
 
  private:
@@ -5283,6 +5349,7 @@ class BlockParser {
   // pointing into single buffer, vs vector<string> with many allocations
   detail::LineBuffer lines_;
   size_t line_idx_ = 0;
+  uint32_t text_src_ = 0;  // index of lines_' text in Document::texts
 
 
   // Real (non-artifact) line count of the current input, set by
@@ -5424,7 +5491,7 @@ class BlockParser {
   }
 
   // Check if brackets are balanced in a label string
-  bool IsLabelBracketsBalanced(std::string_view label) {
+  bool IsLabelBracketsBalanced(std::string_view label) const {
     int depth = 0;
     for (size_t i = 0; i < label.size(); ++i) {
       if (label[i] == '\\' && i + 1 < label.size()) {
@@ -5516,7 +5583,7 @@ class BlockParser {
             in_fenced_code = true;
             fence_char = potential_fence;
             fence_length = potential_len;
-            Advance();
+            line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
             continue;
           }
         }
@@ -5544,21 +5611,21 @@ class BlockParser {
             }
           }
         }
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
       // Skip indented lines (4+ spaces)
       if (indent >= 4) {
         prev_line_had_content = !detail::IsBlankLine(line);
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
       // Check for blank line - resets prev_line_had_content
       if (detail::IsBlankLine(line)) {
         prev_line_had_content = false;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
@@ -5599,28 +5666,29 @@ class BlockParser {
 
       if (is_block_element) {
         prev_line_had_content = false;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
       // Link ref definitions cannot follow non-blank paragraph content
       if (prev_line_had_content) {
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
       if (!trimmed.starts_with('[')) {
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
       // Find closing bracket (handling escapes, may span multiple lines)
       size_t start_line = line_idx_;
       std::string label_raw;
-      // (Owning: `rest` outlives the Advance() calls below; Safe C++ refuses a
-      // borrow of the line buffer live across a member call.)
-      std::string rest;
+      // A view of the line buffer, live across the line advances below; they
+      // are written as field writes (AdvanceField) because the checker ends
+      // every borrow of the object at a non-const member call.
+      std::string_view rest;
       bool found_close = false;
 
       // First check if closing bracket is on the same line
@@ -5629,13 +5697,13 @@ class BlockParser {
           close_bracket + 1 < trimmed.size() &&
           trimmed[close_bracket + 1] == ':') {
         label_raw = std::string(trimmed.substr(1, close_bracket - 1));
-        rest.assign(detail::TrimLeft(trimmed.substr(close_bracket + 2)));
+        rest = detail::TrimLeft(trimmed.substr(close_bracket + 2));
         found_close = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
       } else {
         // Try multi-line label (label can span multiple lines)
         label_raw = std::string(trimmed.substr(1));  // Content after '['
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
 
         // Collect lines until we find ']:' (limit to reasonable number of
         // lines)
@@ -5660,9 +5728,9 @@ class BlockParser {
             if (valid) {
               label_raw += '\n';
               label_raw += std::string(next_trimmed.substr(0, colon_pos));
-              rest.assign(detail::TrimLeft(next_trimmed.substr(colon_pos + 2)));
+              rest = detail::TrimLeft(next_trimmed.substr(colon_pos + 2));
               found_close = true;
-              Advance();
+              line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
               break;
             }
           }
@@ -5675,7 +5743,7 @@ class BlockParser {
           // Continue collecting label content
           label_raw += '\n';
           label_raw += std::string(next_trimmed);
-          Advance();
+          line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
           ++lines_collected;
         }
       }
@@ -5683,7 +5751,7 @@ class BlockParser {
       if (!found_close) {
         line_idx_ = start_line;
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
@@ -5691,7 +5759,7 @@ class BlockParser {
       if (!IsLabelBracketsBalanced(label_raw)) {
         line_idx_ = start_line;
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
@@ -5701,7 +5769,7 @@ class BlockParser {
       if (normalized.empty()) [[unlikely]] {
         line_idx_ = start_line;
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
@@ -5710,18 +5778,18 @@ class BlockParser {
         if (AtEnd()) {
           line_idx_ = start_line;
           prev_line_had_content = true;
-          Advance();
+          line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
           continue;
         }
         std::string_view next_line = CurrentLine();
         if (detail::IsBlankLine(next_line)) {
           line_idx_ = start_line;
           prev_line_had_content = true;
-          Advance();
+          line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
           continue;
         }
-        rest.assign(detail::TrimLeft(next_line));
-        Advance();
+        rest = detail::TrimLeft(next_line);
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
       }
 
       // Parse destination
@@ -5730,14 +5798,14 @@ class BlockParser {
           rest[0] != '<') {
         line_idx_ = start_line;
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
       std::string destination = detail::DecodeEscapesAndEntities(dest_raw);
       auto rest_after_dest = rest.substr(dest_len);
       bool has_whitespace_before_title =
           rest_after_dest.size() != detail::TrimLeft(rest_after_dest).size();
-      rest.assign(detail::TrimLeft(rest_after_dest));
+      rest = detail::TrimLeft(rest_after_dest);
 
       // Parse optional title (may be on same line or next line)
       std::string title;
@@ -5755,7 +5823,7 @@ class BlockParser {
               trimmed_next[0] == '('))) {
           title_on_new_line = true;
           rest = trimmed_next;
-          Advance();
+          line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         }
       }
 
@@ -5813,7 +5881,7 @@ class BlockParser {
             title_content += '\n';
             rest = next_line;
             i = 0;
-            Advance();
+            line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
           }
         }  // close else block for whitespace check
       } else if (!rest.empty()) {
@@ -5827,7 +5895,7 @@ class BlockParser {
       if (dest_raw.empty() && dest_len == 0) {
         line_idx_ = start_line;
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
@@ -5840,7 +5908,7 @@ class BlockParser {
         // Title on same line failed - invalid link ref
         line_idx_ = start_line;
         prev_line_had_content = true;
-        Advance();
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         continue;
       }
 
@@ -5937,7 +6005,7 @@ class BlockParser {
         close_bracket + 1 < trimmed.size() &&
         trimmed[close_bracket + 1] == ':') {
       label_raw = std::string(trimmed.substr(1, close_bracket - 1));
-      rest.assign(detail::TrimLeft(trimmed.substr(close_bracket + 2)));
+      rest = detail::TrimLeft(trimmed.substr(close_bracket + 2));
       found_close = true;
       Advance();
     } else {
@@ -5964,7 +6032,7 @@ class BlockParser {
           if (valid) {
             label_raw += '\n';
             label_raw += std::string(next_trimmed.substr(0, colon_pos));
-            rest.assign(detail::TrimLeft(next_trimmed.substr(colon_pos + 2)));
+            rest = detail::TrimLeft(next_trimmed.substr(colon_pos + 2));
             found_close = true;
             Advance();
             break;
@@ -6010,7 +6078,7 @@ class BlockParser {
         line_idx_ = start_line;
         return false;
       }
-      rest.assign(detail::TrimLeft(next_line));
+      rest = detail::TrimLeft(next_line);
       Advance();
     }
 
@@ -6023,7 +6091,7 @@ class BlockParser {
     auto rest_after_dest = rest.substr(dest_len);
     bool has_whitespace_before_title =
         rest_after_dest.size() != detail::TrimLeft(rest_after_dest).size();
-    rest.assign(detail::TrimLeft(rest_after_dest));
+    rest = detail::TrimLeft(rest_after_dest);
 
     // Parse optional title (may be on next line)
     bool title_valid = true;
@@ -6197,6 +6265,14 @@ class BlockParser {
     return true;
   }
 
+  // Appends lines [from, to) each followed by '\n'.
+  void CopyLinesWithNewlines(size_t from, size_t to, std::string& out) const {
+    for (size_t i = from; i < to; ++i) {
+      out.append(lines_[i]);
+      out += '\n';
+    }
+  }
+
   bool TryParseFencedCodeBlock(std::vector<BlockNode>& blocks) {
     std::string_view line = CurrentLine();
     int indent = detail::CountIndent(line);
@@ -6231,13 +6307,19 @@ class BlockParser {
 
     Advance();
 
-    // Collect code content
+    // Collect code content. While span_ok, the content is exactly the source
+    // lines first_line..last_line with their '\n's, so nothing is copied; the
+    // first line that breaks that copies what came before into `content`.
     std::string content;
     bool found_closing = false;
+    bool span_ok = indent == 0;
+    const size_t first_line = line_idx_;
+    size_t last_line = first_line;
+    bool any_line = false;
     while (!AtEnd()) {
-      // (Owning: Advance() below is a member call, and Safe C++ refuses a
-      // borrow of the line buffer live across it.)
-      std::string code_line{CurrentLine()};
+      // A view: its last use is before Advance(), so no borrow of the line
+      // buffer is live across the member call.
+      std::string_view code_line = CurrentLine();
 
       // Check for closing fence - must be indented < 4 spaces
       int close_indent = detail::CountIndent(code_line);
@@ -6269,22 +6351,48 @@ class BlockParser {
         }
       }
 
-      // Remove indentation from code line (appends directly, no intermediate
-      // string)
-      detail::AppendRemoveIndent(code_line, indent, content);
-      content += '\n';
+      if (span_ok && any_line && !lines_.FollowedByNewline(last_line)) {
+        span_ok = false;
+        CopyLinesWithNewlines(first_line, line_idx_, content);
+      }
+      if (!span_ok) {
+        // Remove indentation from code line (appends directly, no
+        // intermediate string)
+        detail::AppendRemoveIndent(code_line, indent, content);
+        content += '\n';
+      }
+      last_line = line_idx_;
+      any_line = true;
       Advance();
     }
+    if (span_ok && any_line && found_closing &&
+        !lines_.FollowedByNewline(last_line)) {
+      span_ok = false;
+      CopyLinesWithNewlines(first_line, last_line + 1, content);
+    }
 
-    // If unclosed, remove the trailing newline that was added for the last line
-    // (CommonMark spec: unclosed blocks don't include final newline)
-    if (!found_closing && !content.empty() && content.back() == '\n') {
-      content.pop_back();
+    Text text;
+    if (span_ok) {
+      if (any_line) {
+        size_t start = lines_.OffsetOf(first_line);
+        size_t end = lines_.OffsetOf(last_line) + lines_[last_line].size();
+        // Closed: the last line's '\n' is content; unclosed: it is not
+        // (CommonMark: unclosed blocks don't include the final newline).
+        if (found_closing) ++end;
+        text = Text(text_src_, start, end - start);
+      }
+    } else {
+      // If unclosed, remove the trailing newline that was added for the last
+      // line (CommonMark spec: unclosed blocks don't include final newline)
+      if (!found_closing && !content.empty() && content.back() == '\n') {
+        content.pop_back();
+      }
+      text = Text::Owned(std::move(content));
     }
 
     last_fence_found_closing_ = found_closing;
     blocks.emplace_back(std::in_place_type<CodeBlock>, std::move(info_string),
-                        std::move(content), true, fence_char);
+                        std::move(text), true, fence_char);
     return true;
   }
 
@@ -6832,9 +6940,7 @@ class BlockParser {
           skip = content_pos;  // Skip to actual content
         }
 
-        // (Owning: first_content outlives the Advance() below, and Safe C++
-        // refuses a borrow of the line buffer live across a member call.)
-        std::string first_content{expanded_trimmed.substr(skip)};
+        std::string_view first_content = expanded_trimmed.substr(skip);
 
         // GFM `tasklist` extension: if the first line of the item begins with a
         // `[ ]`, `[x]` or `[X]` marker followed by a space or tab, it is a task
@@ -6868,7 +6974,9 @@ class BlockParser {
 
         item_buf += first_content;
         item_buf += '\n';
-        Advance();
+        // A field write, not Advance(): first_content is still used below and
+        // the checker ends every borrow of the object at a non-const call.
+        line_idx_ += line_idx_ < lines_.size() ? 1 : 0;
         had_blank_line = false;
 
         // Collect continuation lines
@@ -7201,7 +7309,7 @@ class BlockParser {
       return false;
 
     blocks.emplace_back(std::in_place_type<CodeBlock>, std::string{},
-                        std::move(content), false);
+                        Text::Owned(std::move(content)), false);
     return true;
   }
 
@@ -7581,20 +7689,26 @@ class BlockParser {
     if (std::holds_alternative<Paragraph>(block)) {
       std::string text =
           StableText(std::get<Paragraph>(block).raw_content);
-      InlineParser parser(text, doc.link_references, doc.inline_nodes, state);
+      uint32_t src = static_cast<uint32_t>(doc.texts.size());
+      InlineParser parser(text, doc.link_references, doc.inline_nodes, state,
+                          src);
       parser.enable_autolink = enable_autolink;
       parser.enable_strikethrough = enable_strikethrough;
       parser.enable_latex_math = enable_latex_math;
       std::vector<InlineNodeId> children = parser.Parse();
+      doc.texts.push_back(std::move(text));
       std::get<Paragraph>(block).children = std::move(children);
     } else if (std::holds_alternative<Heading>(block)) {
       std::string text =
           StableText(std::get<Heading>(block).raw_content);
-      InlineParser parser(text, doc.link_references, doc.inline_nodes, state);
+      uint32_t src = static_cast<uint32_t>(doc.texts.size());
+      InlineParser parser(text, doc.link_references, doc.inline_nodes, state,
+                          src);
       parser.enable_autolink = enable_autolink;
       parser.enable_strikethrough = enable_strikethrough;
       parser.enable_latex_math = enable_latex_math;
       std::vector<InlineNodeId> children = parser.Parse();
+      doc.texts.push_back(std::move(text));
       std::get<Heading>(block).children = std::move(children);
     } else if (std::holds_alternative<DetailsBlock>(block)) {
       ParseInlines(std::get<DetailsBlock>(block).summary, doc, state);
@@ -7620,12 +7734,14 @@ class BlockParser {
       for (size_t i = 0; i < positions.size(); ++i) {
         auto [r, c] = positions[i];
         std::string text = std::move(texts[i]);
+        uint32_t src = static_cast<uint32_t>(doc.texts.size());
         InlineParser parser(text, doc.link_references, doc.inline_nodes,
-                            state);
+                            state, src);
         parser.enable_autolink = enable_autolink;
         parser.enable_strikethrough = enable_strikethrough;
         parser.enable_latex_math = enable_latex_math;
         std::vector<InlineNodeId> children = parser.Parse();
+        doc.texts.push_back(std::move(text));
         std::get<Table>(block).rows[r].cells[c].children =
             std::move(children);
       }
@@ -7671,9 +7787,11 @@ class HtmlRenderer {
     size_t text_size = 0;
     for (const auto& node : doc.inline_nodes) {
       if (std::holds_alternative<Text>(node)) {
-        text_size += std::get<Text>(node).content.size();
+        const Text& t = std::get<Text>(node);
+        text_size += t.is_span ? t.len : t.owned.size();
       } else if (std::holds_alternative<HtmlInline>(node)) {
-        text_size += std::get<HtmlInline>(node).content.size();
+        const Text& t = std::get<HtmlInline>(node).text;
+        text_size += t.is_span ? t.len : t.owned.size();
       } else if (std::holds_alternative<Code>(node)) {
         text_size += std::get<Code>(node).content.size();
       } else if (std::holds_alternative<Math>(node)) {
@@ -7710,7 +7828,7 @@ class HtmlRenderer {
     } else if (std::holds_alternative<ThematicBreak>(block)) {
       out += "<hr />\n";
     } else if (std::holds_alternative<CodeBlock>(block)) {
-      RenderCodeBlock(std::get<CodeBlock>(block), out);
+      RenderCodeBlock(std::get<CodeBlock>(block), doc, out);
     } else if (std::holds_alternative<DetailsBlock>(block)) {
       RenderDetailsBlock(std::get<DetailsBlock>(block), doc, out);
     } else if (std::holds_alternative<HtmlBlock>(block)) {
@@ -7762,7 +7880,9 @@ class HtmlRenderer {
     }
   }
 
-  void RenderCodeBlock(const CodeBlock& block, std::string& out) {
+  void RenderCodeBlock(const CodeBlock& block, const Document& doc,
+                       std::string& out) {
+    std::string_view content = TextContent(block.text, doc);
     if (!block.info_string.empty()) {
       size_t end = block.info_string.find_first_of(" \t");
       std::string_view lang =
@@ -7773,13 +7893,13 @@ class HtmlRenderer {
         out += "<pre><code class=\"language-";
         detail::EscapeHtmlTo(lang, out);
         out += "\">";
-        detail::EscapeHtmlTo(block.content, out);
+        detail::EscapeHtmlTo(content, out);
         out += "</code></pre>\n";
         return;
       }
     }
     out += "<pre><code>";
-    detail::EscapeHtmlTo(block.content, out);
+    detail::EscapeHtmlTo(content, out);
     out += "</code></pre>\n";
   }
 
@@ -7951,7 +8071,7 @@ class HtmlRenderer {
       // (An if/else chain rather than std::visit with a capturing lambda:
       // Safe C++ refuses a lambda capturing `this` in a non-const method.)
       if (std::holds_alternative<Text>(node)) {
-        detail::EscapeHtmlTo(std::get<Text>(node).content, out);
+        detail::EscapeHtmlTo(TextContent(std::get<Text>(node), doc), out);
       } else if (std::holds_alternative<SoftBreak>(node)) {
         out += '\n';
       } else if (std::holds_alternative<HardBreak>(node)) {
@@ -8016,15 +8136,16 @@ class HtmlRenderer {
         }
         out += " />";
       } else if (std::holds_alternative<HtmlInline>(node)) {
-        const HtmlInline& n = std::get<HtmlInline>(node);
+        std::string_view content =
+            TextContent(std::get<HtmlInline>(node).text, doc);
         if (safe) {
           out += "<!-- raw HTML omitted -->";
         } else if (enable_tagfilter &&
-                   detail::tagfilter::IsDisallowedTag(n.content)) {
+                   detail::tagfilter::IsDisallowedTag(content)) {
           out.append("&lt;");
-          out.append(n.content.substr(1));
+          out.append(content.substr(1));
         } else {
-          out += n.content;
+          out += content;
         }
       }
     }
@@ -8475,7 +8596,7 @@ void DebugInlines(const Document& doc, std::string& result,
     if (std::holds_alternative<Text>(node)) {
       result += p;
       result += "Text: \"";
-      result += std::get<Text>(node).content;
+      result += TextContent(std::get<Text>(node), doc);
       result += "\"\n";
     } else if (std::holds_alternative<SoftBreak>(node)) {
       result += p + "SoftBreak\n";
@@ -8507,7 +8628,7 @@ void DebugInlines(const Document& doc, std::string& result,
     } else if (std::holds_alternative<HtmlInline>(node)) {
       result += p;
       result += "HtmlInline: ";
-      result += std::get<HtmlInline>(node).content;
+      result += TextContent(std::get<HtmlInline>(node).text, doc);
       result += "\n";
     }
   }

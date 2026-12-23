@@ -14,7 +14,7 @@ RUN apt-get update \
 
 # Safe C release package, auto-selected for the build platform via `uname -m`
 # (works under qemu/buildx emulation); override with SAFE_C_PLATFORM if needed.
-ARG SAFE_C_VERSION=safe-c-v0.5.13
+ARG SAFE_C_VERSION=safe-c-v0.5.27
 ARG SAFE_C_PLATFORM=
 RUN set -eu; \
     platform="${SAFE_C_PLATFORM:-$(case "$(uname -m)" in \

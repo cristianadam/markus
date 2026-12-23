@@ -2715,7 +2715,7 @@ inline std::string DecodeEscapesAndEntities(std::string_view text) {
         if (digits > 0 && digits <= (is_hex ? 6u : 7u) &&
             num_end < text.size() && text[num_end] == ';') {
           std::string_view num_sv{text.substr(num_start, digits)};
-          uint32_t code_point;
+          uint32_t code_point = 0;
           if (ParseUint(num_sv, code_point, is_hex ? 16 : 10)) {
             result += CodePointToUtf8(code_point);
             i = num_end + 1;
@@ -3126,6 +3126,7 @@ struct InlineState {
   std::vector<InlineNodeId> free_ids_;
   std::vector<DelimiterNode> delimiter_scratch_;
   std::vector<DelimiterNode> link_delimiter_scratch_;
+  std::vector<InlineNodeId> emphasis_release_scratch_;
 
   // Nesting depth of each pool node (0 for leaves, 1 + deepest child for
   // containers), indexed by node ID; enforces kMaxInlineNesting.
@@ -3411,17 +3412,19 @@ class [[gsl::Pointer]] InlineParser {
     InlineNode& node = Node(id);
     if (std::holds_alternative<Emphasis>(node)) {
       std::vector<InlineNodeId> children =
-          std::get<Emphasis>(node).children;
+          std::move(std::get<Emphasis>(node).children);
       for (InlineNodeId child : children) Release(child);
     } else if (std::holds_alternative<Strong>(node)) {
-      std::vector<InlineNodeId> children = std::get<Strong>(node).children;
+      std::vector<InlineNodeId> children =
+          std::move(std::get<Strong>(node).children);
       for (InlineNodeId child : children) Release(child);
     } else if (std::holds_alternative<Strikethrough>(node)) {
       std::vector<InlineNodeId> children =
-          std::get<Strikethrough>(node).children;
+          std::move(std::get<Strikethrough>(node).children);
       for (InlineNodeId child : children) Release(child);
     } else if (std::holds_alternative<Link>(node)) {
-      std::vector<InlineNodeId> children = std::get<Link>(node).children;
+      std::vector<InlineNodeId> children =
+          std::move(std::get<Link>(node).children);
       for (InlineNodeId child : children) Release(child);
     }
   }
@@ -3745,6 +3748,7 @@ class [[gsl::Pointer]] InlineParser {
         size_t opener_idx = state_.delimiter_scratch_[opener_idx0].pos;
         size_t original_result_size = state_.result_scratch_.size();
         state_.link_scratch_.clear();
+        state_.link_scratch_.reserve(original_result_size - opener_idx - 1);
         for (size_t i = opener_idx + 1; i < state_.result_scratch_.size(); ++i) {
           state_.link_scratch_.push_back(state_.result_scratch_[i]);
         }
@@ -3771,6 +3775,7 @@ class [[gsl::Pointer]] InlineParser {
               std::move(state_.link_delimiter_scratch_);
           ProcessEmphasis(link_nodes, link_delims);
           state_.link_scratch_ = std::move(link_nodes);
+          state_.link_delimiter_scratch_ = std::move(link_delims);
         }
 
         // Remove the opener text node.
@@ -3794,8 +3799,7 @@ class [[gsl::Pointer]] InlineParser {
           Link link;
           link.destination = std::move(target->first);
           link.title = std::move(target->second);
-          link.children =
-              Slice(state_.link_scratch_, 0, state_.link_scratch_.size());
+          link.children = std::move(state_.link_scratch_);
           state_.result_scratch_.push_back(Emit<Link>(std::move(link)));
         }
 
@@ -4038,7 +4042,8 @@ class [[gsl::Pointer]] InlineParser {
           pos_ = end + 1;
           Link link;
           link.destination = detail::EncodeUrl(content);
-          link.children.push_back(AddToPool(Text(content)));
+          link.children.push_back(
+              AddToPool(Text(src_, start, end - start)));
           return link;
         }
       }
@@ -4116,7 +4121,8 @@ class [[gsl::Pointer]] InlineParser {
           pos_ = end + 1;
           Link link;
           link.destination = "mailto:" + std::string(content);
-          link.children.push_back(AddToPool(Text(content)));
+          link.children.push_back(
+              AddToPool(Text(src_, start, end - start)));
           return link;
         }
       }
@@ -4161,7 +4167,7 @@ class [[gsl::Pointer]] InlineParser {
       if (digits > 0 && digits <= (is_hex ? 6u : 7u) &&
           num_end < text_.size() && text_[num_end] == ';') {
         std::string_view num_sv{text_.substr(num_start, digits)};
-        uint32_t code_point;
+        uint32_t code_point = 0;
         if (ParseUint(num_sv, code_point, is_hex ? 16 : 10)) {
           pos_ = num_end + 1;
           return detail::CodePointToUtf8(code_point);
@@ -4569,10 +4575,22 @@ class [[gsl::Pointer]] InlineParser {
       size_t out_pos = 0;
     };
     std::vector<Opener> openers;
+    // Bracket openers share the delimiter stack but never enter this stack.
+    // Reserve only for delimiters that can actually become emphasis/math
+    // openers, avoiding a large allocation for bracket-heavy link text.
+    size_t emphasis_delimiters = 0;
+    for (const InlineState::DelimiterNode& d : delimiters) {
+      if (d.delimiter == '*' || d.delimiter == '_' || d.delimiter == '~' ||
+          d.delimiter == '$') {
+        ++emphasis_delimiters;
+      }
+    }
+    openers.reserve(emphasis_delimiters);
     // `latexmath` extension: indices into `openers` of the pending `$`
     // openers (mirrors md4c's DOLLAR_OPENERS). A closer matches only the TOP
     // one, with an equal run length; math spans do not nest.
     std::vector<size_t> math_openers;
+    if (enable_latex_math) math_openers.reserve(emphasis_delimiters);
     auto truncate_openers = [&](size_t n) {
       openers.resize(n);
       while (!math_openers.empty() && math_openers.back() >= n) {
@@ -4685,10 +4703,8 @@ class [[gsl::Pointer]] InlineParser {
         size_t stack_idx = k - 1;
         Opener o = openers[stack_idx];
         InlineState::DelimiterNode& opener = delimiters[o.index];
-        std::vector<InlineNodeId> children;
-        for (size_t ci = o.out_pos + 1; ci < closer_pos; ++ci) {
-          children.push_back(out[ci]);
-        }
+        std::vector<InlineNodeId> children =
+            Slice(out, o.out_pos + 1, closer_pos);
 
         // GFM `strikethrough`: the opener and closer must have the SAME
         // number of tildes, and both whole runs are consumed. When the
@@ -4752,23 +4768,27 @@ class [[gsl::Pointer]] InlineParser {
     }
     while (in < nodes.size()) out.push_back(nodes[in++]);
 
-    // Drop the text nodes of fully consumed delimiter runs and write the result
-    // back. (The keep/release split avoids a call that may change borrowed memory.)
-    std::vector<InlineNodeId> result;
-    result.reserve(out.size());
-    std::vector<InlineNodeId> to_release;
+    // Drop the text nodes of fully consumed delimiter runs and compact the
+    // existing input vector in place. The result never exceeds the original
+    // node count, so clearing `nodes` retains enough capacity for the result.
+    // Keep the release list in reusable scratch storage rather than allocating
+    // a second result vector on every emphasis pass.
+    std::vector<InlineNodeId> to_release =
+        std::move(state_.emphasis_release_scratch_);
+    to_release.clear();
+    nodes.clear();
     for (size_t i = 0; i < out.size(); ++i) {
       InlineNodeId id = out[i];
       bool empty_text = std::holds_alternative<Text>(inline_pool_[id]) &&
                         TextEmpty(std::get<Text>(inline_pool_[id]));
       if (empty_text) {
         to_release.push_back(id);
-        continue;
+      } else {
+        nodes.push_back(id);
       }
-      result.push_back(id);
     }
     for (InlineNodeId id : to_release) Release(id);
-    nodes = std::move(result);
+    state_.emphasis_release_scratch_ = std::move(to_release);
   }
 
   // ===========================================================================
@@ -5050,12 +5070,18 @@ class [[gsl::Pointer]] InlineParser {
                                            AutolinkKind kind) const {
     // Percent-encode like every other link destination.
     if (kind == AutolinkKind::Www) {
-      return detail::EncodeUrl(std::string("http://") +
-                               std::string(matched));
+      std::string result = "http://";
+      const size_t url_size = result.size() + matched.size();
+      result.reserve(url_size + url_size / 4);
+      detail::EncodeUrlTo(matched, result);
+      return result;
     }
     if (kind == AutolinkKind::Email) {
-      return detail::EncodeUrl(std::string("mailto:") +
-                               std::string(matched));
+      std::string result = "mailto:";
+      const size_t url_size = result.size() + matched.size();
+      result.reserve(url_size + url_size / 4);
+      detail::EncodeUrlTo(matched, result);
+      return result;
     }
     return detail::EncodeUrl(matched);
   }
@@ -5071,7 +5097,7 @@ class [[gsl::Pointer]] InlineParser {
     size_t pos = 0;
     bool matched_any = false;
     while (pos < text_view.size()) {
-      AutolinkKind kind;
+      AutolinkKind kind = AutolinkKind::None;
       size_t match = TryMatchAutolink(text_view, pos, kind);
       if (match > 0) {
         if (text_start < pos) {
@@ -5081,7 +5107,8 @@ class [[gsl::Pointer]] InlineParser {
         std::string matched{text_view.substr(pos, match)};
         Link link;
         link.destination = MakeAutolinkDestination(matched, kind);
-        link.children.push_back(AddToPool(Text(std::string(matched))));
+        link.children.push_back(
+            AddToPool(Text::Owned(std::move(matched))));
         out.push_back(Emit<Link>(std::move(link)));
         pos += match;
         text_start = pos;
@@ -6769,7 +6796,7 @@ class BlockParser {
       if (delim != '.' && delim != ')') [[unlikely]]
         return false;
 
-      uint32_t start_val;
+      uint32_t start_val = 0;
       if (!ParseUint(trimmed.substr(0, num_end), start_val, 10)) return false;
       start = static_cast<int>(start_val);
       delimiter = delim;
@@ -7348,7 +7375,7 @@ class BlockParser {
     std::vector<TableAlign> aligns;
     aligns.reserve(delim_cells.size());
     for (auto& c : delim_cells) {
-      TableAlign a;
+      TableAlign a{};
       if (!detail::ClassifyDelimiterCell(c, a)) return std::nullopt;
       aligns.push_back(a);
     }

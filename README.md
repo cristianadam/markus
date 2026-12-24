@@ -492,11 +492,11 @@ Benchmarks compare Markus against [cmark-gfm](https://github.com/github/cmark-gf
 
 | Platform | Markus vs cmark-gfm | Markus vs md4c |
 |----------|---------------------|----------------|
-| Ubuntu (Linux) | 1.22x faster | 1.48x slower |
-| Windows | 1.06x faster | 2.09x slower |
-| macOS (arm64) | 1.30x faster | 1.67x slower |
+| Ubuntu (Linux) | 1.16x faster | 1.62x slower |
+| Windows | 1.08x faster | 1.93x slower |
+| macOS (arm64) | 1.37x faster | 1.64x slower |
 
-**Average: ~1.19x faster than cmark-gfm, ~1.75x slower than md4c.**
+**Average: ~1.19x faster than cmark-gfm, ~1.73x slower than md4c.**
 
 #### GFM Extensions
 
@@ -504,12 +504,12 @@ Each extension benchmark runs the corresponding parser with that extension enabl
 
 | Extension | Markus vs cmark-gfm | Markus vs md4c |
 |-----------|---------------------|----------------|
-| Autolink | 1.53x faster | 1.59x slower |
-| Strikethrough | 1.35x faster | 3.06x slower |
-| Task list | 1.14x faster | 3.00x slower |
-| Tag filter | 1.25x faster | 2.37x slower |
+| Autolink | 1.67x faster | 1.43x slower |
+| Strikethrough | 1.46x faster | 2.70x slower |
+| Task list | 1.02x slower | 3.43x slower |
+| Tag filter | 1.20x faster | 2.42x slower |
 
-**Average: ~1.30x faster than cmark-gfm, ~2.51x slower than md4c.**
+**Average: ~1.27x faster than cmark-gfm, ~2.50x slower than md4c.**
 
 #### LaTeX Math
 
@@ -517,9 +517,9 @@ md4c runs with `MD_FLAG_LATEXMATHSPANS`; cmark-gfm has no math extension, so it 
 
 | Extension | Markus vs cmark-gfm | Markus vs md4c |
 |-----------|---------------------|----------------|
-| LaTeX math | 1.13x faster | 3.41x slower |
+| LaTeX math | 1.34x faster | 2.88x slower |
 
-Markus is faster than cmark-gfm on every platform for CommonMark and in every GFM extension benchmark except task list on Windows (1.01x slower); LaTeX math is faster than cmark-gfm on all three platforms (1.08-1.25x). The remaining gap to md4c is most pronounced on nested block structures (nested block quotes and lists) and the extension paths (task list, tag filter, LaTeX math), where recursive descent parsing carries more overhead than md4c's lean table-driven core.
+Markus is faster than cmark-gfm on every platform for CommonMark and in every GFM extension benchmark except task list on macOS (1.08x slower); LaTeX math is faster than cmark-gfm on all three platforms (1.11-1.75x). The remaining gap to md4c is most pronounced on nested block structures (nested block quotes and lists) and the extension paths (task list, tag filter, LaTeX math), where recursive descent parsing carries more overhead than md4c's lean table-driven core.
 
 ## Unicode Support
 
